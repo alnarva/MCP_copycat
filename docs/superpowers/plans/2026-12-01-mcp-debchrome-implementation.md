@@ -1,21 +1,24 @@
-# MCP_DEBChrome Implementation Plan
+# MCP_DEBChrome Implementation Plan (Universal Multi-Transport MCP)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Construir `MCP_DEBChrome` — una extensión de Google Chrome (Manifest V3) y un Hub MCP local multiplexado que permiten a múltiples agentes (`agy`, `claude`, `opencode` y posteriores) controlar simultáneamente el navegador Chrome real del usuario en segundo plano usando el Árbol de Accesibilidad y eventos CDP nativos (`isTrusted: true`).
+**Goal:** Construir `MCP_DEBChrome` — una extensión de Google Chrome (Manifest V3) con **su propio servidor MCP universal** capaz de conectar **cualquier agente de IA existente o futuro** (vía Streamable HTTP `/mcp`, HTTP+SSE `/sse` o Stdio `debchrome mcp`) al navegador Chrome real del usuario en segundo plano, usando el Árbol de Accesibilidad y eventos CDP nativos (`isTrusted: true`).
 
-**Architecture:** Una extensión MV3 (`extension/`) mantiene un WebSocket persistente (asistido por un documento `offscreen`) hacia un Hub local en Node.js/TypeScript (`hub/` en `127.0.0.1:19222`). El Hub expone un endpoint MCP Streamable HTTP (`/mcp`) con aislamiento de pestaña por sesión para múltiples agentes concurrentes, un proxy `stdio` opcional para clientes legados y un script idempotente (`scripts/sync-agents.mjs`) que registra el servidor en Antigravity, Claude Code y OpenCode.
+**Architecture:** La extensión MV3 (`extension/`) mantiene un puente WebSocket persistente hacia su propio servidor MCP local en Node.js/TypeScript (`hub/` en `127.0.0.1:19222`). El servidor MCP es 100 % agnóstico de agente: expone simultáneamente los tres transportes del estándar MCP (`/mcp`, `/sse` + `/messages`, y `debchrome mcp` sobre `stdio`), identifica automáticamente a cualquier agente entrante por su handshake MCP (`clientInfo`), aísla su pestaña por sesión y muestra los agentes activos más botones de conexión en 1 clic directamente en el Popup de Chrome.
 
-**Tech Stack:** Node.js `>= 22` (`v26.13.1`), TypeScript `5.8+`, `@modelcontextprotocol/sdk`, `ws`, `zod`, `vitest`, Chrome Extension Manifest V3 (`chrome.debugger` CDP `1.3`, `chrome.tabs`, `chrome.tabGroups`, `chrome.offscreen`).
+**Tech Stack:** Node.js `>= 22` (`v26.13.1`), TypeScript `5.8+`, `@modelcontextprotocol/sdk` (`McpServer`, `StreamableHTTPServerTransport`, `SSEServerTransport`, `StdioServerTransport`), `ws`, `zod`, `vitest`, Chrome Extension Manifest V3 (`chrome.debugger` CDP `1.3`, `chrome.tabs`, `chrome.tabGroups`, `chrome.offscreen`).
 
 ## Global Constraints
 
 - Plataforma: Linux (Omarchy / Arch Linux), Google Chrome `>= 144` o Chromium `>= 144`, Node.js `>= 22`.
 - Escucha exclusiva en `127.0.0.1` (puerto por defecto `19222`, configurable por `DEBCHROME_PORT`).
-- Transporte primario MCP: Streamable HTTP en `http://127.0.0.1:19222/mcp` + adaptador `stdio` en `hub/dist/stdio-proxy.js`.
-- Prohibido usar selectores CSS específicos de sitios web (LinkedIn, WhatsApp, Facebook); toda acción sobre elementos usa referencias `ref` (`e1`, `e2`...) respaldadas por `backendDOMNodeId` del Árbol de Accesibilidad.
-- Ejecución en segundo plano por defecto (`active: false`) agrupando pestañas de agentes en el grupo `DEBChrome` (`purple`), sin robar foco del escritorio.
-- Bloqueo obligatorio en Hub y Extensión de esquemas internos (`chrome://`, `chrome-extension://`, `edge://`, `about:`, `file://`) y dominios en `DEBCHROME_BLOCKED_DOMAINS`.
+- Soporte obligatorio y simultáneo de los **3 transportes universales MCP**:
+  1. Streamable HTTP: `http://127.0.0.1:19222/mcp`
+  2. Legacy HTTP+SSE: `http://127.0.0.1:19222/sse` + `POST /messages`
+  3. Stdio con auto-arranque del Hub: `/home/alnar/Projects/MCP_DEBChrome/bin/debchrome mcp`
+- Cero lógica acoplada a agentes concretos en el servidor MCP: cualquier cliente MCP estándar se registra dinámicamente mediante `mcpServer.server.getClientVersion()`.
+- Cero selectores CSS quemados de sitios web; toda interacción usa referencias `ref` (`e1`, `e2`...) respaldadas por `backendDOMNodeId` del Árbol de Accesibilidad.
+- Ejecución en segundo plano por defecto (`active: false`) agrupando pestañas en `DEBChrome` (`purple`), bloqueando esquemas internos (`chrome://`, `file://`) y dominios en `DEBCHROME_BLOCKED_DOMAINS`.
 
 ---
 
@@ -25,42 +28,42 @@
 /home/alnar/Projects/MCP_DEBChrome/
 ├── .env.example                        # Variables de entorno documentadas (ya creado)
 ├── .gitignore                          # Exclusiones de git (ya creado)
-├── configs/                            # Plantillas de configuración por agente y systemd (ya creadas)
-│   ├── agy.mcp_config.json
-│   ├── claude.mcp.json
-│   ├── opencode.json
-│   ├── stdio-fallback.mcp.json
-│   └── debchrome-hub.service
+├── configs/
+│   ├── universal-mcp.json              # Las 3 plantillas estándar MCP válidas para CUALQUIER agente
+│   ├── debchrome-hub.service           # Unidad systemd --user para auto-inicio en sesión
+│   └── examples/                       # Ejemplos rápidos (agy, claude, opencode)
 ├── hub/
-│   ├── package.json                    # Dependencias del Hub MCP y scripts de build/test
+│   ├── package.json                    # Dependencias del servidor MCP y scripts de build/test
 │   ├── tsconfig.json                   # Configuración TypeScript NodeNext ESM
 │   ├── src/
-│   │   ├── protocol.ts                 # Configuración, validación de URLs/dominios y tipos JSON-RPC
+│   │   ├── protocol.ts                 # Configuración, tipos (ConnectedAgentInfo) y guardia de URLs
 │   │   ├── token.ts                    # Generación/lectura segura de .debchrome-token (0600)
 │   │   ├── bridge.ts                   # Servidor WS /ext + correlación RPC + tabla ref->backendDOMNodeId
-│   │   ├── tools.ts                    # Registro de las 13 herramientas MCP sobre McpServer
-│   │   ├── index.ts                    # Servidor HTTP (:19222) con /health, /mcp y upgrade WS /ext
-│   │   └── stdio-proxy.ts             # Puente Stdio <-> Streamable HTTP para clientes heredados
+│   │   ├── tools.ts                    # Fábrica McpServer con las 13 herramientas y tabId aislado
+│   │   ├── server.ts                   # App HTTP unificada (/mcp, /sse, /messages, /agents, /health)
+│   │   ├── index.ts                    # Punto de entrada del proceso Hub
+│   │   └── stdio-proxy.ts             # Puente Stdio <-> Streamable HTTP invocado por `debchrome mcp`
 │   └── test/
 │       ├── security-and-token.test.ts  # Tests de bloqueo de URLs/dominios y token seguro
 │       ├── bridge.test.ts              # Tests de auth WS, RPC concurrente y mapa de refs por pestaña
-│       └── sync-agents.test.ts         # Tests de fusión idempotente de configs de agentes
+│       ├── universal-mcp.test.ts       # Test E2E de múltiples agentes (HTTP + SSE) conectándose al MCP
+│       └── sync-agents.test.ts         # Tests de inyección genérica (--target) y autodetección
 ├── extension/
 │   ├── manifest.json                   # Manifest V3 de la extensión Chrome
 │   ├── offscreen.html                  # Documento offscreen para latido MV3
-│   ├── offscreen.js                    # Ping cada 20s para mantener activo el Service Worker
+│   ├── offscreen.js                    # Ping cada 20s para mantener vivo el Service Worker
 │   ├── background.js                   # Cliente WS + chrome.debugger CDP 1.3 + grupo DEBChrome
-│   ├── popup.html                      # UI de emparejamiento de token, estado y botón Pausar
-│   └── popup.js                        # Lógica del popup conectada a chrome.storage.local
+│   ├── popup.html                      # Centro de Conexión Universal (agentes activos + copiar MCP en 1 clic)
+│   └── popup.js                        # Lógica del popup conectada al Hub (/agents) y storage
 ├── scripts/
-│   └── sync-agents.mjs                 # Inyector no destructivo para agy, claude y opencode
+│   └── sync-agents.mjs                 # Auto-descubridor opcional + inyector universal `--target <json>`
 └── bin/
-    └── debchrome                       # CLI: start | stop | status | token | sync-agents | install-service
+    └── debchrome                       # CLI: mcp | start | stop | status | agents | token | sync-agents | install-service
 ```
 
 ---
 
-### Task 1: Base del Hub, Seguridad de Dominios y Gestión de Token
+### Task 1: Base del Servidor MCP, Seguridad de Dominios y Token de Emparejamiento
 
 **Files:**
 - Create: `hub/package.json`
@@ -75,7 +78,7 @@
   - `assertAllowedUrl(rawUrl: string, blockedDomains: string[]): URL`
   - `ensureAuthToken(tokenFilePath: string): string`
   - `verifyTokenConstantTime(expected: string, candidate: string): boolean`
-  - Types: `HubConfig`, `ExtensionRequest`, `ExtensionResponse`, `SnapshotNode`, `RefTarget`
+  - Types: `HubConfig`, `ConnectedAgentInfo`, `ExtensionRequest`, `ExtensionResponse`, `SnapshotNode`, `RefTarget`
 
 - [ ] **Step 1: Crear `hub/package.json` y `hub/tsconfig.json` e instalar dependencias**
 
@@ -125,7 +128,7 @@ Crear `/home/alnar/Projects/MCP_DEBChrome/hub/tsconfig.json`:
 }
 ```
 
-Instalar paquetes:
+Instalar dependencias:
 ```bash
 cd /home/alnar/Projects/MCP_DEBChrome/hub && npm install
 ```
@@ -203,6 +206,15 @@ export interface HubConfig {
   groupColor: "grey" | "blue" | "red" | "yellow" | "green" | "pink" | "purple" | "cyan" | "orange";
   blockedDomains: string[];
   cmdTimeoutMs: number;
+}
+
+export interface ConnectedAgentInfo {
+  sessionId: string;
+  clientName: string;
+  clientVersion: string;
+  transport: "streamable-http" | "sse";
+  assignedTabId: number | null;
+  connectedAt: string;
 }
 
 export interface ExtensionRequest {
@@ -342,13 +354,7 @@ git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(hub): add protocol pol
 **Interfaces:**
 - Consumes: `HubConfig`, `ExtensionRequest`, `ExtensionResponse`, `SnapshotNode`, `RefTarget` (`protocol.ts`), `verifyTokenConstantTime` (`token.ts`)
 - Produces:
-  - `class ExtensionBridge`
-    - `attachUpgrade(server: http.Server): void`
-    - `isConnected(): boolean`
-    - `call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>`
-    - `storeSnapshotRefs(tabId: number, nodes: SnapshotNode[]): Array<SnapshotNode & { ref: string }>`
-    - `resolveRef(tabId: number, ref: string): RefTarget`
-    - `close(): Promise<void>`
+  - `class ExtensionBridge` (`attachUpgrade`, `isConnected`, `call`, `storeSnapshotRefs`, `resolveRef`, `close`)
 
 - [ ] **Step 1: Escribir el test fallido en `hub/test/bridge.test.ts`**
 
@@ -377,7 +383,6 @@ describe("ExtensionBridge WebSocket RPC & A11y ref isolation", () => {
     await new Promise<void>((r) => server!.listen(0, "127.0.0.1", r));
     const port = (server.address() as { port: number }).port;
 
-    // Bad token
     await expect(
       new Promise((resolve, reject) => {
         const ws = new WebSocket(`ws://127.0.0.1:${port}/ext?token=bad`, {
@@ -388,7 +393,6 @@ describe("ExtensionBridge WebSocket RPC & A11y ref isolation", () => {
       })
     ).rejects.toThrow();
 
-    // Evil web origin even with right token
     await expect(
       new Promise((resolve, reject) => {
         const ws = new WebSocket(`ws://127.0.0.1:${port}/ext?token=secret-token-12345678901234567890`, {
@@ -420,14 +424,13 @@ describe("ExtensionBridge WebSocket RPC & A11y ref isolation", () => {
     });
 
     const [resA, resB] = await Promise.all([
-      bridge.call<{ echoed: { agent: string } }>("tabs.ping", { agent: "agy", delayMs: 25 }),
-      bridge.call<{ echoed: { agent: string } }>("tabs.ping", { agent: "opencode", delayMs: 5 }),
+      bridge.call<{ echoed: { agent: string } }>("tabs.ping", { agent: "agent-alpha", delayMs: 25 }),
+      bridge.call<{ echoed: { agent: string } }>("tabs.ping", { agent: "agent-beta", delayMs: 5 }),
     ]);
 
-    expect(resA.echoed.agent).toBe("agy");
-    expect(resB.echoed.agent).toBe("opencode");
+    expect(resA.echoed.agent).toBe("agent-alpha");
+    expect(resB.echoed.agent).toBe("agent-beta");
 
-    // Verify per-tab ref isolation so Agent A and Agent B never overwrite each other's e1
     const snapTab10 = bridge.storeSnapshotRefs(10, [
       { role: "button", name: "Comentar", backendDOMNodeId: 501 },
     ]);
@@ -556,7 +559,7 @@ export class ExtensionBridge {
           );
         }
       } catch {
-        // Ignore malformed non-RPC frames
+        // Ignore non-RPC frames
       }
     });
 
@@ -579,7 +582,7 @@ export class ExtensionBridge {
   public async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (!this.isConnected() || !this.activeSocket) {
       throw new Error(
-        "DEBChrome extension is not connected. Open Chrome, check the DEBChrome icon, and verify the pairing token."
+        "DEBChrome extension is not connected. Open Chrome, click the DEBChrome icon, and verify the pairing token."
       );
     }
 
@@ -652,7 +655,7 @@ export class ExtensionBridge {
 - [ ] **Step 4: Ejecutar tests y hacer commit**
 
 Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
-Expected: PASS (all tests passing).
+Expected: PASS.
 
 ```bash
 git -C /home/alnar/Projects/MCP_DEBChrome add hub/src/bridge.ts hub/test/bridge.test.ts
@@ -661,21 +664,93 @@ git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(hub): add authenticate
 
 ---
 
-### Task 3: Herramientas MCP Multi-Agente, Servidor Streamable HTTP y Proxy Stdio
+### Task 3: Servidor MCP Universal Triple-Transporte (`/mcp`, `/sse`, `stdio`) y Registro Dinámico de Agentes
 
 **Files:**
 - Create: `hub/src/tools.ts`
+- Create: `hub/src/server.ts`
 - Create: `hub/src/index.ts`
 - Create: `hub/src/stdio-proxy.ts`
+- Test: `hub/test/universal-mcp.test.ts`
 
 **Interfaces:**
-- Consumes: `ExtensionBridge` (`bridge.ts`), `HubConfig`, `assertAllowedUrl`, `SnapshotNode` (`protocol.ts`), `ensureAuthToken` (`token.ts`)
+- Consumes: `ExtensionBridge` (`bridge.ts`), `HubConfig`, `ConnectedAgentInfo`, `assertAllowedUrl` (`protocol.ts`)
 - Produces:
-  - `createAgentMcpServer(bridge: ExtensionBridge, config: HubConfig): McpServer` (cada sesión MCP recibe su propia instancia con `defaultTabId` aislado)
-  - Servidor HTTP en `127.0.0.1:19222` (`/health`, `/mcp`, `/ext`)
-  - Ejecutable `dist/stdio-proxy.js` para clientes `stdio`
+  - `createAgentMcpServer(bridge, config, onTabAssigned?: (tabId: number | null) => void): McpServer`
+  - `createHubHttpServer(bridge, config): { httpServer: http.Server; closeAll: () => Promise<void> }`
+    - `POST/GET/DELETE /mcp` (Streamable HTTP para cualquier agente moderno)
+    - `GET /sse` + `POST /messages` (HTTP+SSE para cualquier agente/orquestador clásico)
+    - `GET /agents` (lista en tiempo real de todos los agentes conectados con su `clientName`, `clientVersion`, `transport` y `assignedTabId`)
+    - `GET /health`
+  - `hub/src/stdio-proxy.ts` (Stdio universal invocado por `debchrome mcp`)
 
-- [ ] **Step 1: Implementar `hub/src/tools.ts` con las 13 herramientas MCP y aislamiento de pestaña por sesión**
+- [ ] **Step 1: Escribir el test fallido en `hub/test/universal-mcp.test.ts` probando dos agentes distintos conectándose por Streamable HTTP y SSE a la vez**
+
+```typescript
+import { describe, it, expect, afterEach } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
+import { ExtensionBridge } from "../src/bridge.js";
+import { loadConfig } from "../src/protocol.js";
+import { createHubHttpServer } from "../src/server.js";
+
+describe("Universal Multi-Transport MCP Server (/mcp + /sse + /agents)", () => {
+  let cleanup: (() => Promise<void>) | null = null;
+
+  afterEach(async () => {
+    if (cleanup) await cleanup();
+    cleanup = null;
+  });
+
+  it("connects arbitrary agents simultaneously over Streamable HTTP and SSE and tracks clientInfo", async () => {
+    const cfg = loadConfig({});
+    const bridge = new ExtensionBridge("tok-12345678901234567890123456789012", cfg);
+    const { httpServer, closeAll } = createHubHttpServer(bridge, cfg);
+
+    await new Promise<void>((r) => httpServer.listen(0, "127.0.0.1", r));
+    const port = (httpServer.address() as { port: number }).port;
+    cleanup = closeAll;
+
+    // Agente arbitrario #1 vía Streamable HTTP
+    const agentHttp = new Client({ name: "any-modern-agent", version: "2.4.0" });
+    const httpTransport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`));
+    await agentHttp.connect(httpTransport);
+
+    // Agente arbitrario #2 vía SSE clásico
+    const agentSse = new Client({ name: "custom-python-or-hermes-agent", version: "1.0.3" });
+    const sseTransport = new SSEClientTransport(new URL(`http://127.0.0.1:${port}/sse`));
+    await agentSse.connect(sseTransport);
+
+    // Ambos descubren exactamente las 13 herramientas del MCP propio de la extensión
+    const [toolsHttp, toolsSse] = await Promise.all([agentHttp.listTools(), agentSse.listTools()]);
+    expect(toolsHttp.tools.map((t) => t.name)).toContain("page_snapshot");
+    expect(toolsSse.tools.map((t) => t.name)).toContain("page_type");
+    expect(toolsHttp.tools).toHaveLength(13);
+
+    // El endpoint /agents reporta en vivo ambos agentes sin configuración previa
+    const agentsRes = await fetch(`http://127.0.0.1:${port}/agents`);
+    const agentsBody = (await agentsRes.json()) as { agents: Array<{ clientName: string; transport: string }> };
+
+    expect(agentsBody.agents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ clientName: "any-modern-agent", transport: "streamable-http" }),
+        expect.objectContaining({ clientName: "custom-python-or-hermes-agent", transport: "sse" }),
+      ])
+    );
+
+    await agentHttp.close();
+    await agentSse.close();
+  });
+});
+```
+
+- [ ] **Step 2: Ejecutar el test y verificar que falla**
+
+Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Expected: FAIL (`Cannot find module '../src/server.js'`).
+
+- [ ] **Step 3: Implementar `hub/src/tools.ts`, `hub/src/server.ts`, `hub/src/index.ts` y `hub/src/stdio-proxy.ts`**
 
 Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/tools.ts`:
 
@@ -685,14 +760,21 @@ import { z } from "zod";
 import { ExtensionBridge } from "./bridge.js";
 import { assertAllowedUrl, HubConfig, SnapshotNode } from "./protocol.js";
 
-export function createAgentMcpServer(bridge: ExtensionBridge, config: HubConfig): McpServer {
+export function createAgentMcpServer(
+  bridge: ExtensionBridge,
+  config: HubConfig,
+  onTabAssigned?: (tabId: number | null) => void
+): McpServer {
   const server = new McpServer({
     name: "debchrome",
-    version: "0.1.0",
+    version: "0.2.0",
   });
 
-  // Cada agente conectado tiene su propio defaultTabId para no pisar a otros agentes
   let sessionTabId: number | null = null;
+  const setSessionTab = (id: number | null) => {
+    sessionTabId = id;
+    onTabAssigned?.(id);
+  };
 
   const resolveTabId = (explicit?: number): number => {
     const id = explicit ?? sessionTabId;
@@ -734,7 +816,7 @@ export function createAgentMcpServer(bridge: ExtensionBridge, config: HubConfig)
         groupTitle: config.groupTitle,
         groupColor: config.groupColor,
       });
-      sessionTabId = res.tabId;
+      setSessionTab(res.tabId);
       return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
     }
   );
@@ -753,7 +835,7 @@ export function createAgentMcpServer(bridge: ExtensionBridge, config: HubConfig)
         force,
         groupTitle: config.groupTitle,
       });
-      if (sessionTabId === targetId) sessionTabId = null;
+      if (sessionTabId === targetId) setSessionTab(null);
       return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
     }
   );
@@ -768,7 +850,7 @@ export function createAgentMcpServer(bridge: ExtensionBridge, config: HubConfig)
     async ({ url, tabId }) => {
       assertAllowedUrl(url, config.blockedDomains);
       const targetId = resolveTabId(tabId);
-      sessionTabId = targetId;
+      setSessionTab(targetId);
       const res = await bridge.call("page.navigate", { tabId: targetId, url });
       return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
     }
@@ -783,7 +865,7 @@ export function createAgentMcpServer(bridge: ExtensionBridge, config: HubConfig)
     },
     async ({ tabId, interactiveOnly }) => {
       const targetId = resolveTabId(tabId);
-      sessionTabId = targetId;
+      setSessionTab(targetId);
       const raw = await bridge.call<{
         url: string;
         title: string;
@@ -967,20 +1049,207 @@ export function createAgentMcpServer(bridge: ExtensionBridge, config: HubConfig)
 }
 ```
 
-- [ ] **Step 2: Implementar `hub/src/index.ts` (Servidor HTTP/MCP multi-sesión) y `hub/src/stdio-proxy.ts`**
-
-Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/index.ts`:
+Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/server.ts`:
 
 ```typescript
 import crypto from "node:crypto";
 import http from "node:http";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
+import { ExtensionBridge } from "./bridge.js";
+import { ConnectedAgentInfo, HubConfig } from "./protocol.js";
+import { createAgentMcpServer } from "./tools.js";
+
+export function createHubHttpServer(bridge: ExtensionBridge, config: HubConfig) {
+  const httpSessions = new Map<string, StreamableHTTPServerTransport>();
+  const sseSessions = new Map<string, SSEServerTransport>();
+  const agentRegistry = new Map<string, ConnectedAgentInfo>();
+
+  function setExtensionCors(req: http.IncomingMessage, res: http.ServerResponse) {
+    const origin = req.headers.origin || "";
+    if (origin.startsWith("chrome-extension://")) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+    }
+  }
+
+  const httpServer = http.createServer(async (req, res) => {
+    try {
+      setExtensionCors(req, res);
+      if (req.method === "OPTIONS") {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+
+      const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+
+      // 1. Estado de salud y agentes conectados (consumido por CLI y Popup de Chrome)
+      if (url.pathname === "/health" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            extensionConnected: bridge.isConnected(),
+            activeAgentSessions: agentRegistry.size,
+            endpoints: {
+              streamableHttp: `http://${config.host}:${config.port}/mcp`,
+              sse: `http://${config.host}:${config.port}/sse`,
+            },
+          })
+        );
+        return;
+      }
+
+      if (url.pathname === "/agents" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ agents: Array.from(agentRegistry.values()) }));
+        return;
+      }
+
+      // 2. Transporte Universal #1: Streamable HTTP (/mcp)
+      if (url.pathname === "/mcp") {
+        const sessionId = req.headers["mcp-session-id"] as string | undefined;
+
+        if (sessionId && httpSessions.has(sessionId)) {
+          await httpSessions.get(sessionId)!.handleRequest(req, res);
+          return;
+        }
+
+        if (!sessionId && req.method === "POST") {
+          let currentSessionId = "";
+          const mcpServer = createAgentMcpServer(bridge, config, (tabId) => {
+            const info = agentRegistry.get(currentSessionId);
+            if (info) info.assignedTabId = tabId;
+          });
+
+          const transport = new StreamableHTTPServerTransport({
+            sessionIdGenerator: () => crypto.randomUUID(),
+            onsessioninitialized: (id) => {
+              currentSessionId = id;
+              httpSessions.set(id, transport);
+              const client = mcpServer.server.getClientVersion();
+              agentRegistry.set(id, {
+                sessionId: id,
+                clientName: client?.name || "unknown-mcp-agent",
+                clientVersion: client?.version || "0.0.0",
+                transport: "streamable-http",
+                assignedTabId: null,
+                connectedAt: new Date().toISOString(),
+              });
+            },
+          });
+
+          mcpServer.server.oninitialized = () => {
+            const client = mcpServer.server.getClientVersion();
+            const entry = agentRegistry.get(currentSessionId);
+            if (entry && client) {
+              entry.clientName = client.name;
+              entry.clientVersion = client.version;
+            }
+          };
+
+          transport.onclose = () => {
+            if (currentSessionId) {
+              httpSessions.delete(currentSessionId);
+              agentRegistry.delete(currentSessionId);
+            }
+          };
+
+          await mcpServer.connect(transport);
+          await transport.handleRequest(req, res);
+          return;
+        }
+
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid or missing MCP session" }));
+        return;
+      }
+
+      // 3. Transporte Universal #2: HTTP + SSE (/sse y POST /messages)
+      if (url.pathname === "/sse" && req.method === "GET") {
+        const sseTransport = new SSEServerTransport("/messages", res);
+        const id = sseTransport.sessionId;
+        sseSessions.set(id, sseTransport);
+
+        agentRegistry.set(id, {
+          sessionId: id,
+          clientName: "connecting-sse-agent",
+          clientVersion: "0.0.0",
+          transport: "sse",
+          assignedTabId: null,
+          connectedAt: new Date().toISOString(),
+        });
+
+        const mcpServer = createAgentMcpServer(bridge, config, (tabId) => {
+          const info = agentRegistry.get(id);
+          if (info) info.assignedTabId = tabId;
+        });
+
+        mcpServer.server.oninitialized = () => {
+          const client = mcpServer.server.getClientVersion();
+          const entry = agentRegistry.get(id);
+          if (entry && client) {
+            entry.clientName = client.name;
+            entry.clientVersion = client.version;
+          }
+        };
+
+        sseTransport.onclose = () => {
+          sseSessions.delete(id);
+          agentRegistry.delete(id);
+        };
+
+        await mcpServer.connect(sseTransport);
+        return;
+      }
+
+      if (url.pathname === "/messages" && req.method === "POST") {
+        const sessionId = url.searchParams.get("sessionId") || "";
+        const sseTransport = sseSessions.get(sessionId);
+        if (!sseTransport) {
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Unknown SSE sessionId" }));
+          return;
+        }
+        await sseTransport.handlePostMessage(req, res);
+        return;
+      }
+
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Not found" }));
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+      }
+      res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+    }
+  });
+
+  bridge.attachUpgrade(httpServer);
+
+  async function closeAll() {
+    for (const t of httpSessions.values()) await t.close().catch(() => {});
+    for (const t of sseSessions.values()) await t.close().catch(() => {});
+    await bridge.close();
+    if (httpServer.listening) {
+      await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    }
+  }
+
+  return { httpServer, closeAll };
+}
+```
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/index.ts`:
+
+```typescript
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { ExtensionBridge } from "./bridge.js";
 import { loadConfig } from "./protocol.js";
+import { createHubHttpServer } from "./server.js";
 import { ensureAuthToken } from "./token.js";
-import { createAgentMcpServer } from "./tools.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, "..", "..");
@@ -989,80 +1258,19 @@ const TOKEN_PATH = path.join(PROJECT_ROOT, ".debchrome-token");
 const config = loadConfig(process.env);
 const authToken = ensureAuthToken(TOKEN_PATH);
 const bridge = new ExtensionBridge(authToken, config);
-
-const sessions = new Map<string, StreamableHTTPServerTransport>();
-
-const httpServer = http.createServer(async (req, res) => {
-  try {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
-
-    if (url.pathname === "/health" && req.method === "GET") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          extensionConnected: bridge.isConnected(),
-          activeAgentSessions: sessions.size,
-          port: config.port,
-        })
-      );
-      return;
-    }
-
-    if (url.pathname === "/mcp") {
-      const sessionId = req.headers["mcp-session-id"] as string | undefined;
-
-      if (sessionId && sessions.has(sessionId)) {
-        const transport = sessions.get(sessionId)!;
-        await transport.handleRequest(req, res);
-        return;
-      }
-
-      if (!sessionId && req.method === "POST") {
-        const transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: () => crypto.randomUUID(),
-          onsessioninitialized: (id) => {
-            sessions.set(id, transport);
-          },
-        });
-
-        transport.onclose = () => {
-          if (transport.sessionId) {
-            sessions.delete(transport.sessionId);
-          }
-        };
-
-        const mcpServer = createAgentMcpServer(bridge, config);
-        await mcpServer.connect(transport);
-        await transport.handleRequest(req, res);
-        return;
-      }
-
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Invalid or expired MCP session" }));
-      return;
-    }
-
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: "Not found" }));
-  } catch (err) {
-    res.writeHead(500, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
-  }
-});
-
-bridge.attachUpgrade(httpServer);
+const { httpServer, closeAll } = createHubHttpServer(bridge, config);
 
 httpServer.listen(config.port, config.host, () => {
-  console.log(`[DEBChrome Hub] Listening on http://${config.host}:${config.port}/mcp`);
-  console.log(`[DEBChrome Hub] Extension WS endpoint: ws://${config.host}:${config.port}/ext`);
-  console.log(`[DEBChrome Hub] Pairing token file: ${TOKEN_PATH}`);
+  console.log(`[DEBChrome MCP] Streamable HTTP : http://${config.host}:${config.port}/mcp`);
+  console.log(`[DEBChrome MCP] Legacy SSE      : http://${config.host}:${config.port}/sse`);
+  console.log(`[DEBChrome MCP] Connected Agents: http://${config.host}:${config.port}/agents`);
+  console.log(`[DEBChrome MCP] Extension WS    : ws://${config.host}:${config.port}/ext`);
 });
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, async () => {
-    await bridge.close();
-    httpServer.close(() => process.exit(0));
+    await closeAll();
+    process.exit(0);
   });
 }
 ```
@@ -1096,20 +1304,20 @@ await httpTransport.start();
 await stdio.start();
 ```
 
-- [ ] **Step 3: Compilar TypeScript y verificar cero errores**
+- [ ] **Step 4: Compilar y ejecutar tests verificando ambos protocolos MCP en paralelo**
 
 Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm run build && npm test`  
-Expected: Compilación limpia generando `hub/dist/` y todos los tests en verde.
+Expected: PASS en todas las suites incluyendo `universal-mcp.test.ts`.
 
 ```bash
-git -C /home/alnar/Projects/MCP_DEBChrome add hub/src/tools.ts hub/src/index.ts hub/src/stdio-proxy.ts
-git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(hub): implement multi-session Streamable HTTP MCP server and stdio proxy"
+git -C /home/alnar/Projects/MCP_DEBChrome add hub/src/tools.ts hub/src/server.ts hub/src/index.ts hub/src/stdio-proxy.ts hub/test/universal-mcp.test.ts
+git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(hub): add universal triple-transport MCP server (/mcp, /sse, stdio) and live agent registry"
 ```
 
 
 ---
 
-### Task 4: Extensión de Chrome Manifest V3 (`extension/`)
+### Task 4: Extensión Chrome MV3 con Centro de Conexión Universal (`extension/`)
 
 **Files:**
 - Create: `extension/manifest.json`
@@ -1120,8 +1328,8 @@ git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(hub): implement multi-
 - Create: `extension/popup.js`
 
 **Interfaces:**
-- Consumes: WebSocket endpoint `ws://127.0.0.1:19222/ext?token=<HEX_TOKEN>` y los 13 métodos JSON-RPC emitidos por `hub/src/tools.ts`.
-- Produces: Extensión descomprimida lista para cargarse en `chrome://extensions` con soporte de pestañas en segundo plano (`DEBChrome` group), `Accessibility.getFullAXTree`, eventos `Input.*` (`isTrusted: true`), captura de red/consola y botón de pausa global.
+- Consumes: `ws://127.0.0.1:19222/ext?token=<HEX_TOKEN>` y `http://127.0.0.1:19222/agents`.
+- Produces: Extensión MV3 con ejecución CDP en segundo plano, grupo `DEBChrome`, y Popup con lista en vivo de agentes conectados + copiador en 1 clic de los 3 conectores MCP universales (`/mcp`, `/sse`, `stdio`).
 
 - [ ] **Step 1: Crear `extension/manifest.json`, `extension/offscreen.html` y `extension/offscreen.js`**
 
@@ -1130,9 +1338,9 @@ Crear `/home/alnar/Projects/MCP_DEBChrome/extension/manifest.json`:
 ```json
 {
   "manifest_version": 3,
-  "name": "DEBChrome — Multi-Agent MCP Bridge",
-  "version": "0.1.0",
-  "description": "Puente local estilo Claude-in-Chrome para que Antigravity, Claude Code, OpenCode y otros agentes operen pestañas en segundo plano.",
+  "name": "DEBChrome — Universal Agent MCP",
+  "version": "0.2.0",
+  "description": "Conecta cualquier agente de IA a tu Chrome real en segundo plano mediante su propio servidor MCP universal (HTTP, SSE y Stdio).",
   "permissions": [
     "debugger",
     "tabs",
@@ -1149,7 +1357,7 @@ Crear `/home/alnar/Projects/MCP_DEBChrome/extension/manifest.json`:
     "type": "module"
   },
   "action": {
-    "default_title": "DEBChrome MCP",
+    "default_title": "DEBChrome Universal MCP",
     "default_popup": "popup.html"
   }
 }
@@ -1175,7 +1383,7 @@ setInterval(() => {
 }, 20000);
 ```
 
-- [ ] **Step 2: Crear `extension/background.js` (motor CDP 1.3 + grupo de pestañas + reconexión WS)**
+- [ ] **Step 2: Crear `extension/background.js` (motor CDP 1.3 + Árbol de Accesibilidad + grupo de pestañas)**
 
 Crear `/home/alnar/Projects/MCP_DEBChrome/extension/background.js`:
 
@@ -1209,23 +1417,22 @@ async function ensureOffscreenKeepalive() {
     await chrome.offscreen.createDocument({
       url: "offscreen.html",
       reasons: ["BLOBS"],
-      justification: "Keep local MCP WebSocket bridge alive for background AI agents",
+      justification: "Keep local universal MCP WebSocket bridge alive for background AI agents",
     });
   }
 }
 
 async function getSettings() {
-  const data = await chrome.storage.local.get({
+  return chrome.storage.local.get({
     hubWsUrl: DEFAULT_HUB_WS,
     token: "",
     paused: false,
   });
-  return data;
 }
 
 async function setBadge(state) {
   const map = {
-    connected: { text: "ON", color: "#16a34a" },
+    connected: { text: "MCP", color: "#16a34a" },
     paused: { text: "PAUS", color: "#d97706" },
     disconnected: { text: "OFF", color: "#6b7280" },
   };
@@ -1709,7 +1916,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 ensureOffscreenKeepalive().then(connectHub);
 ```
 
-- [ ] **Step 3: Crear `extension/popup.html` y `extension/popup.js`**
+- [ ] **Step 3: Crear `extension/popup.html` y `extension/popup.js` con lista en vivo de agentes conectados y copiador MCP universal**
 
 Crear `/home/alnar/Projects/MCP_DEBChrome/extension/popup.html`:
 
@@ -1720,60 +1927,83 @@ Crear `/home/alnar/Projects/MCP_DEBChrome/extension/popup.html`:
     <meta charset="utf-8" />
     <style>
       body {
-        width: 320px;
+        width: 350px;
         font-family: system-ui, -apple-system, sans-serif;
         margin: 14px;
         color: #111827;
       }
       h2 { margin: 0 0 8px; font-size: 15px; }
+      h3 { margin: 12px 0 6px; font-size: 12px; text-transform: uppercase; color: #4b5563; }
       .status {
         padding: 6px 10px;
         border-radius: 6px;
         font-size: 12px;
         font-weight: 600;
-        margin-bottom: 12px;
+        margin-bottom: 10px;
       }
       .ok { background: #dcfce7; color: #166534; }
       .warn { background: #fef3c7; color: #92400e; }
       .off { background: #f3f4f6; color: #374151; }
-      label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+      label { display: block; font-size: 11px; font-weight: 600; margin-bottom: 3px; }
       input {
         width: 100%;
         box-sizing: border-box;
         padding: 6px 8px;
-        margin-bottom: 10px;
+        margin-bottom: 8px;
         border: 1px solid #d1d5db;
         border-radius: 6px;
         font-family: monospace;
-        font-size: 12px;
+        font-size: 11px;
       }
-      .row { display: flex; gap: 8px; }
+      .row { display: flex; gap: 6px; margin-bottom: 6px; }
       button {
         flex: 1;
-        padding: 7px 10px;
+        padding: 6px 8px;
         border: 0;
         border-radius: 6px;
         cursor: pointer;
         font-weight: 600;
-        font-size: 12px;
+        font-size: 11px;
       }
-      #saveBtn { background: #4f46e5; color: white; }
-      #pauseBtn { background: #e5e7eb; color: #111827; }
+      .primary { background: #4f46e5; color: white; }
+      .secondary { background: #e5e7eb; color: #111827; }
+      .copy-btn { background: #eef2ff; color: #3730a3; }
+      .agents-list {
+        background: #f9fafb;
+        border: 1px solid #e5e7eb;
+        border-radius: 6px;
+        padding: 6px 8px;
+        font-size: 11px;
+        max-height: 95px;
+        overflow-y: auto;
+      }
+      .agent-item { display: flex; justify-content: space-between; padding: 2px 0; }
+      .muted { color: #6b7280; }
     </style>
   </head>
   <body>
-    <h2>DEBChrome Multi-Agent Bridge</h2>
-    <div id="statusBox" class="status off">Comprobando estado...</div>
+    <h2>DEBChrome — Universal MCP</h2>
+    <div id="statusBox" class="status off">Comprobando servidor MCP...</div>
 
+    <h3>Conectar Cualquier Agente (1 clic)</h3>
+    <div class="row">
+      <button id="copyHttp" class="copy-btn">Copiar URL /mcp</button>
+      <button id="copySse" class="copy-btn">Copiar URL /sse</button>
+      <button id="copyStdio" class="copy-btn">Copiar Stdio</button>
+    </div>
+
+    <h3>Agentes Conectados Ahora</h3>
+    <div id="agentsBox" class="agents-list muted">Ningún agente activo</div>
+
+    <h3>Emparejamiento Local</h3>
     <label for="wsInput">Hub WebSocket</label>
     <input id="wsInput" type="text" value="ws://127.0.0.1:19222/ext" />
-
-    <label for="tokenInput">Pairing Token (./bin/debchrome token)</label>
-    <input id="tokenInput" type="password" placeholder="Pega el token hex de 64 caracteres" />
+    <label for="tokenInput">Token (./bin/debchrome token)</label>
+    <input id="tokenInput" type="password" placeholder="Token hex de 64 caracteres" />
 
     <div class="row">
-      <button id="saveBtn">Guardar y Conectar</button>
-      <button id="pauseBtn">Pausar</button>
+      <button id="saveBtn" class="primary">Guardar y Conectar</button>
+      <button id="pauseBtn" class="secondary">Pausar Agentes</button>
     </div>
 
     <script src="popup.js"></script>
@@ -1785,10 +2015,49 @@ Crear `/home/alnar/Projects/MCP_DEBChrome/extension/popup.js`:
 
 ```javascript
 const statusBox = document.getElementById("statusBox");
+const agentsBox = document.getElementById("agentsBox");
 const wsInput = document.getElementById("wsInput");
 const tokenInput = document.getElementById("tokenInput");
 const saveBtn = document.getElementById("saveBtn");
 const pauseBtn = document.getElementById("pauseBtn");
+
+function deriveHttpBase(wsUrl) {
+  try {
+    const u = new URL(wsUrl);
+    return `http://${u.host}`;
+  } catch {
+    return "http://127.0.0.1:19222";
+  }
+}
+
+async function copySnippet(btn, text) {
+  await navigator.clipboard.writeText(text);
+  const prev = btn.textContent;
+  btn.textContent = "✓ Copiado";
+  setTimeout(() => {
+    btn.textContent = prev;
+  }, 1200);
+}
+
+async function refreshAgents(httpBase) {
+  try {
+    const res = await fetch(`${httpBase}/agents`);
+    const data = await res.json();
+    const list = data.agents || [];
+    if (list.length === 0) {
+      agentsBox.innerHTML = '<span class="muted">0 agentes conectados en este instante</span>';
+      return;
+    }
+    agentsBox.innerHTML = list
+      .map(
+        (a) =>
+          `<div class="agent-item"><span><strong>${a.clientName}</strong> (${a.transport})</span><span class="muted">${a.assignedTabId ? "tab #" + a.assignedTabId : "idle"}</span></div>`
+      )
+      .join("");
+  } catch {
+    agentsBox.innerHTML = '<span class="muted">Servidor MCP local apagado</span>';
+  }
+}
 
 async function refreshUi() {
   const stored = await chrome.storage.local.get({
@@ -1800,18 +2069,48 @@ async function refreshUi() {
   tokenInput.value = stored.token;
   pauseBtn.textContent = stored.paused ? "Reanudar Agentes" : "Pausar Agentes";
 
+  const httpBase = deriveHttpBase(stored.hubWsUrl);
   const status = await chrome.runtime.sendMessage({ type: "DEBCHROME_STATUS" });
+
   if (stored.paused) {
     statusBox.className = "status warn";
     statusBox.textContent = "Pausado manualmente (debuggers desconectados)";
   } else if (status?.connected) {
     statusBox.className = "status ok";
-    statusBox.textContent = "Conectado al Hub MCP local";
+    statusBox.textContent = `MCP Activo en ${httpBase}/mcp`;
   } else {
     statusBox.className = "status off";
-    statusBox.textContent = "Desconectado (verifica Hub y Token)";
+    statusBox.textContent = "Desconectado (inicia Hub y verifica Token)";
   }
+
+  await refreshAgents(httpBase);
 }
+
+document.getElementById("copyHttp").addEventListener("click", (e) => {
+  const base = deriveHttpBase(wsInput.value);
+  copySnippet(e.currentTarget, `${base}/mcp`);
+});
+
+document.getElementById("copySse").addEventListener("click", (e) => {
+  const base = deriveHttpBase(wsInput.value);
+  copySnippet(e.currentTarget, `${base}/sse`);
+});
+
+document.getElementById("copyStdio").addEventListener("click", (e) => {
+  const snippet = JSON.stringify(
+    {
+      mcpServers: {
+        debchrome: {
+          command: "/home/alnar/Projects/MCP_DEBChrome/bin/debchrome",
+          args: ["mcp"],
+        },
+      },
+    },
+    null,
+    2
+  );
+  copySnippet(e.currentTarget, snippet);
+});
 
 saveBtn.addEventListener("click", async () => {
   await chrome.storage.local.set({
@@ -1841,16 +2140,16 @@ node --check /home/alnar/Projects/MCP_DEBChrome/extension/background.js
 node --check /home/alnar/Projects/MCP_DEBChrome/extension/popup.js
 node --check /home/alnar/Projects/MCP_DEBChrome/extension/offscreen.js
 ```
-Expected: Salida vacía con código `0`.
+Expected: Código `0` sin errores.
 
 ```bash
 git -C /home/alnar/Projects/MCP_DEBChrome add extension/
-git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(extension): add Chrome MV3 multi-agent bridge with A11y tree and CDP input"
+git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(extension): add Chrome MV3 universal MCP popup with live agent monitor"
 ```
 
 ---
 
-### Task 5: Sincronizador Universal de Agentes (`scripts/sync-agents.mjs`) y CLI (`bin/debchrome`)
+### Task 5: CLI Universal (`debchrome mcp`) e Inyector Extensible de Agentes (`scripts/sync-agents.mjs`)
 
 **Files:**
 - Create: `scripts/sync-agents.mjs`
@@ -1859,8 +2158,9 @@ git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(extension): add Chrome
 
 **Interfaces:**
 - Produces:
-  - `syncAgentConfigs({ homeDir, mcpUrl }): Array<{ agent: string; path: string; status: string }>`
-  - Ejecutable `/home/alnar/Projects/MCP_DEBChrome/bin/debchrome` (`start | stop | status | token | sync-agents | install-service`)
+  - `injectGenericMcpConfig(targetPath: string, entry: Record<string, unknown>): void` (inyecta el MCP en cualquier archivo JSON estándar `mcpServers` de cualquier agente nuevo mediante `--target`)
+  - `syncDetectedAgents({ homeDir, mcpUrl }): Array<{ agent: string; path: string; status: string }>`
+  - `bin/debchrome mcp` (comando `stdio` universal que auto-inicia el Hub en segundo plano si está apagado y puentea `stdin/stdout` hacia `/mcp`)
 
 - [ ] **Step 1: Escribir el test fallido en `hub/test/sync-agents.test.ts`**
 
@@ -1869,43 +2169,40 @@ import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { syncAgentConfigs } from "../../scripts/sync-agents.mjs";
+import { injectGenericMcpConfig, syncDetectedAgents } from "../../scripts/sync-agents.mjs";
 
-describe("syncAgentConfigs non-destructive merge", () => {
-  it("preserves existing MCP servers while injecting debchrome into agy, claude, and opencode", () => {
-    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "debchrome-home-"));
+describe("Universal & extensible MCP config injection", () => {
+  it("injects debchrome into any arbitrary agent mcpServers JSON file via injectGenericMcpConfig", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "debchrome-any-"));
+    const customAgentConfig = path.join(dir, "future-agent-mcp.json");
     fs.writeFileSync(
-      path.join(fakeHome, ".claude.json"),
-      JSON.stringify({ mcpServers: { simbad: { url: "http://localhost:9861/sse" } } }, null, 2)
+      customAgentConfig,
+      JSON.stringify({ mcpServers: { existingTool: { command: "echo" } } }, null, 2)
     );
 
-    const results = syncAgentConfigs({
+    injectGenericMcpConfig(customAgentConfig, { url: "http://127.0.0.1:19222/mcp" });
+
+    const parsed = JSON.parse(fs.readFileSync(customAgentConfig, "utf8"));
+    expect(parsed.mcpServers.existingTool.command).toBe("echo");
+    expect(parsed.mcpServers.debchrome.url).toBe("http://127.0.0.1:19222/mcp");
+  });
+
+  it("auto-discovers and updates local agent configs non-destructively", () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "debchrome-home-"));
+    fs.mkdirSync(path.join(fakeHome, ".cursor"), { recursive: true });
+    fs.writeFileSync(path.join(fakeHome, ".cursor", "mcp.json"), "{}");
+
+    const results = syncDetectedAgents({
       homeDir: fakeHome,
       mcpUrl: "http://127.0.0.1:19222/mcp",
     });
 
-    expect(results).toHaveLength(3);
-
-    const agyCfg = JSON.parse(
-      fs.readFileSync(path.join(fakeHome, ".gemini", "config", "mcp_config.json"), "utf8")
+    expect(results.map((r) => r.agent)).toEqual(
+      expect.arrayContaining(["antigravity", "claude-code", "opencode", "cursor"])
     );
-    expect(agyCfg.mcpServers.debchrome.url).toBe("http://127.0.0.1:19222/mcp");
 
-    const claudeCfg = JSON.parse(fs.readFileSync(path.join(fakeHome, ".claude.json"), "utf8"));
-    expect(claudeCfg.mcpServers.simbad.url).toBe("http://localhost:9861/sse");
-    expect(claudeCfg.mcpServers.debchrome).toEqual({
-      type: "http",
-      url: "http://127.0.0.1:19222/mcp",
-    });
-
-    const opencodeCfg = JSON.parse(
-      fs.readFileSync(path.join(fakeHome, ".config", "opencode", "opencode.json"), "utf8")
-    );
-    expect(opencodeCfg.mcp.debchrome).toEqual({
-      type: "remote",
-      url: "http://127.0.0.1:19222/mcp",
-      enabled: true,
-    });
+    const cursorCfg = JSON.parse(fs.readFileSync(path.join(fakeHome, ".cursor", "mcp.json"), "utf8"));
+    expect(cursorCfg.mcpServers.debchrome.url).toBe("http://127.0.0.1:19222/mcp");
   });
 });
 ```
@@ -1915,7 +2212,7 @@ describe("syncAgentConfigs non-destructive merge", () => {
 Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
 Expected: FAIL (`Cannot find module '../../scripts/sync-agents.mjs'`).
 
-- [ ] **Step 3: Implementar `scripts/sync-agents.mjs` y `bin/debchrome`**
+- [ ] **Step 3: Implementar `scripts/sync-agents.mjs` y `bin/debchrome` (incluyendo el modo `debchrome mcp` auto-iniciable)**
 
 Crear `/home/alnar/Projects/MCP_DEBChrome/scripts/sync-agents.mjs`:
 
@@ -1939,50 +2236,77 @@ function writeJsonAtomic(filePath, data) {
   fs.renameSync(tmp, filePath);
 }
 
-export function syncAgentConfigs({
+export function injectGenericMcpConfig(targetPath, entry) {
+  const data = readJsonSafe(targetPath);
+  data.mcpServers = data.mcpServers || {};
+  data.mcpServers.debchrome = entry;
+  writeJsonAtomic(targetPath, data);
+}
+
+export function syncDetectedAgents({
   homeDir = os.homedir(),
   mcpUrl = process.env.DEBCHROME_MCP_URL || "http://127.0.0.1:19222/mcp",
 } = {}) {
   const results = [];
 
-  // 1. Antigravity (agy)
-  const agyPath = path.join(homeDir, ".gemini", "config", "mcp_config.json");
-  const agyData = readJsonSafe(agyPath);
-  agyData.mcpServers = agyData.mcpServers || {};
-  agyData.mcpServers.debchrome = { url: mcpUrl };
-  writeJsonAtomic(agyPath, agyData);
-  results.push({ agent: "antigravity (agy)", path: agyPath, status: "updated" });
+  // Core always-configured local CLI agents
+  injectGenericMcpConfig(path.join(homeDir, ".gemini", "config", "mcp_config.json"), {
+    url: mcpUrl,
+  });
+  results.push({
+    agent: "antigravity",
+    path: path.join(homeDir, ".gemini", "config", "mcp_config.json"),
+    status: "updated",
+  });
 
-  // 2. Claude Code
-  const claudePath = path.join(homeDir, ".claude.json");
-  const claudeData = readJsonSafe(claudePath);
-  claudeData.mcpServers = claudeData.mcpServers || {};
-  claudeData.mcpServers.debchrome = { type: "http", url: mcpUrl };
-  writeJsonAtomic(claudePath, claudeData);
-  results.push({ agent: "claude-code", path: claudePath, status: "updated" });
+  injectGenericMcpConfig(path.join(homeDir, ".claude.json"), {
+    type: "http",
+    url: mcpUrl,
+  });
+  results.push({
+    agent: "claude-code",
+    path: path.join(homeDir, ".claude.json"),
+    status: "updated",
+  });
 
-  // 3. OpenCode
   const opencodePath = path.join(homeDir, ".config", "opencode", "opencode.json");
   const opencodeData = readJsonSafe(opencodePath);
-  if (!opencodeData.$schema) {
-    opencodeData.$schema = "https://opencode.ai/config.json";
-  }
+  if (!opencodeData.$schema) opencodeData.$schema = "https://opencode.ai/config.json";
   opencodeData.mcp = opencodeData.mcp || {};
-  opencodeData.mcp.debchrome = {
-    type: "remote",
-    url: mcpUrl,
-    enabled: true,
-  };
+  opencodeData.mcp.debchrome = { type: "remote", url: mcpUrl, enabled: true };
   writeJsonAtomic(opencodePath, opencodeData);
   results.push({ agent: "opencode", path: opencodePath, status: "updated" });
+
+  // Optional auto-discovered IDE/CLI MCP directories if present on the machine
+  const optionalTargets = [
+    { agent: "cursor", dir: path.join(homeDir, ".cursor"), file: "mcp.json" },
+    { agent: "windsurf", dir: path.join(homeDir, ".codeium", "windsurf"), file: "mcp_config.json" },
+  ];
+
+  for (const item of optionalTargets) {
+    if (fs.existsSync(item.dir)) {
+      const fullPath = path.join(item.dir, item.file);
+      injectGenericMcpConfig(fullPath, { url: mcpUrl });
+      results.push({ agent: item.agent, path: fullPath, status: "updated" });
+    }
+  }
 
   return results;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const out = syncAgentConfigs();
-  for (const item of out) {
-    console.log(`✓ ${item.agent}: ${item.path}`);
+  const args = process.argv.slice(2);
+  const targetIdx = args.indexOf("--target");
+  const mcpUrl = process.env.DEBCHROME_MCP_URL || "http://127.0.0.1:19222/mcp";
+
+  if (targetIdx !== -1 && args[targetIdx + 1]) {
+    const targetFile = path.resolve(args[targetIdx + 1]);
+    injectGenericMcpConfig(targetFile, { url: mcpUrl });
+    console.log(`✓ Injected debchrome MCP into custom target: ${targetFile}`);
+  } else {
+    for (const r of syncDetectedAgents({ mcpUrl })) {
+      console.log(`✓ ${r.agent}: ${r.path}`);
+    }
   }
 }
 ```
@@ -2001,26 +2325,45 @@ PORT="${DEBCHROME_PORT:-19222}"
 
 mkdir -p "$LOG_DIR"
 
+ensure_built() {
+  if [ ! -f "$ROOT_DIR/hub/dist/index.js" ]; then
+    (cd "$ROOT_DIR/hub" && npm run build >&2)
+  fi
+}
+
+start_hub_quiet() {
+  if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+    return 0
+  fi
+  ensure_built
+  nohup node "$ROOT_DIR/hub/dist/index.js" >>"$LOG_DIR/hub.log" 2>&1 &
+  echo $! >"$PID_FILE"
+  for _ in $(seq 1 20); do
+    if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.2
+  done
+}
+
 case "${1:-status}" in
+  mcp)
+    # Transporte universal Stdio: auto-levanta el Hub en 2º plano si no está corriendo y puentea stdin/stdout
+    start_hub_quiet
+    exec node "$ROOT_DIR/hub/dist/stdio-proxy.js"
+    ;;
+
   start)
-    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-      echo "DEBChrome Hub ya está corriendo (PID $(cat "$PID_FILE"))."
-      exit 0
-    fi
-    if [ ! -f "$ROOT_DIR/hub/dist/index.js" ]; then
-      echo "Compilando Hub TypeScript..."
-      (cd "$ROOT_DIR/hub" && npm run build)
-    fi
-    nohup node "$ROOT_DIR/hub/dist/index.js" >>"$LOG_DIR/hub.log" 2>&1 &
-    echo $! >"$PID_FILE"
-    sleep 1
-    echo "✓ DEBChrome Hub iniciado en http://127.0.0.1:$PORT/mcp (PID $(cat "$PID_FILE"))"
+    start_hub_quiet
+    echo "✓ DEBChrome Universal MCP activo:"
+    echo "  • Streamable HTTP : http://127.0.0.1:$PORT/mcp"
+    echo "  • Legacy SSE      : http://127.0.0.1:$PORT/sse"
+    echo "  • Stdio command   : $ROOT_DIR/bin/debchrome mcp"
     ;;
 
   stop)
     if [ -f "$PID_FILE" ]; then
-      PID="$(cat "$PID_FILE")"
-      kill "$PID" 2>/dev/null || true
+      kill "$(cat "$PID_FILE")" 2>/dev/null || true
       rm -f "$PID_FILE"
       echo "✓ DEBChrome Hub detenido."
     else
@@ -2033,19 +2376,23 @@ case "${1:-status}" in
     echo ""
     ;;
 
+  agents)
+    curl -s "http://127.0.0.1:$PORT/agents" || echo '{"agents":[]}'
+    echo ""
+    ;;
+
   token)
-    if [ ! -f "$TOKEN_FILE" ]; then
-      node -e "import('$ROOT_DIR/hub/dist/token.js').then(m => console.log(m.ensureAuthToken('$TOKEN_FILE')))"
-    else
-      cat "$TOKEN_FILE"
-    fi
+    ensure_built
+    node -e "import('$ROOT_DIR/hub/dist/token.js').then(m => console.log(m.ensureAuthToken('$TOKEN_FILE')))"
     ;;
 
   sync-agents)
-    node "$ROOT_DIR/scripts/sync-agents.mjs"
+    shift
+    node "$ROOT_DIR/scripts/sync-agents.mjs" "$@"
     ;;
 
   install-service)
+    ensure_built
     mkdir -p "$HOME/.config/systemd/user"
     cp "$ROOT_DIR/configs/debchrome-hub.service" "$HOME/.config/systemd/user/debchrome-hub.service"
     systemctl --user daemon-reload
@@ -2054,7 +2401,7 @@ case "${1:-status}" in
     ;;
 
   *)
-    echo "Uso: $0 {start|stop|status|token|sync-agents|install-service}"
+    echo "Uso: $0 {mcp|start|stop|status|agents|token|sync-agents [--target file.json]|install-service}"
     exit 1
     ;;
 esac
@@ -2065,21 +2412,21 @@ Dar permisos de ejecución:
 chmod +x /home/alnar/Projects/MCP_DEBChrome/bin/debchrome /home/alnar/Projects/MCP_DEBChrome/scripts/sync-agents.mjs
 ```
 
-- [ ] **Step 4: Ejecutar todos los tests del proyecto y hacer commit**
+- [ ] **Step 4: Ejecutar la suite completa de tests y hacer commit**
 
 Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
-Expected: PASS en las 3 suites (`security-and-token`, `bridge`, `sync-agents`).
+Expected: PASS en las 4 suites (`security-and-token`, `bridge`, `universal-mcp`, `sync-agents`).
 
 ```bash
 git -C /home/alnar/Projects/MCP_DEBChrome add scripts/sync-agents.mjs bin/debchrome hub/test/sync-agents.test.ts
-git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(cli): add multi-agent config sync script and debchrome control CLI"
+git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(cli): add universal debchrome mcp stdio auto-start and extensible agent sync"
 ```
 
 ---
 
-### Task 6: Puesta en Marcha y Verificación E2E en Chrome Real
+### Task 6: Puesta en Marcha y Prueba con Cualquier Agente
 
-- [ ] **Step 1: Iniciar el Hub (o activar el servicio `systemd --user`) y obtener el token**
+- [ ] **Step 1: Iniciar el servidor MCP propio de la extensión y copiar el token de emparejamiento**
 
 ```bash
 /home/alnar/Projects/MCP_DEBChrome/bin/debchrome start
@@ -2088,22 +2435,19 @@ git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(cli): add multi-agent 
 
 - [ ] **Step 2: Cargar la extensión en Google Chrome**
 
-1. Abrir `chrome://extensions` en tu Google Chrome habitual.
-2. Activar **Modo de desarrollador** (esquina superior derecha).
-3. Clic en **Cargar descomprimida** y seleccionar `/home/alnar/Projects/MCP_DEBChrome/extension`.
-4. Abrir el icono de **DEBChrome** en la barra de extensiones, pegar el token mostrado en el paso anterior y pulsar **Guardar y Conectar** (el badge pasará a `ON` en verde).
+1. Abrir `chrome://extensions` en tu Chrome habitual → activar **Modo de desarrollador**.
+2. Clic en **Cargar descomprimida** → seleccionar `/home/alnar/Projects/MCP_DEBChrome/extension`.
+3. Abrir el icono de **DEBChrome** en la barra de extensiones, pegar el token y pulsar **Guardar y Conectar** (badge cambia a `MCP` en verde).
 
-- [ ] **Step 3: Verificar salud del puente y registrar todos los agentes**
+- [ ] **Step 3: Conectar cualquier agente existente o nuevo**
 
-```bash
-/home/alnar/Projects/MCP_DEBChrome/bin/debchrome status
-# Esperado: {"ok":true,"extensionConnected":true,"activeAgentSessions":0,"port":19222}
-
-/home/alnar/Projects/MCP_DEBChrome/bin/debchrome sync-agents
-```
-
-- [ ] **Step 4: Prueba funcional multi-agente (LinkedIn / WhatsApp Web en segundo plano)**
-
-Desde cualquiera de tus agentes (`agy`, `claude` o `opencode`):
-1. Pedirle: *"Usa `debchrome` para listar mis pestañas o abrir `https://web.whatsapp.com` en segundo plano y dime los chats recientes con `page_snapshot`"*.
-2. Confirmar que se crea el grupo morado `DEBChrome` sin robar el foco de tu ventana actual y que `page_snapshot` devuelve las referencias `[e1]`, `[e2]`... listas para operar con `page_click` y `page_type`.
+Desde el propio Popup de la extensión en Chrome (con los botones de 1 clic) o desde consola:
+- **Agente moderno HTTP:** apuntar a `http://127.0.0.1:19222/mcp`
+- **Agente / Orquestador SSE (Hermes, OpenClaw, n8n, etc.):** apuntar a `http://127.0.0.1:19222/sse`
+- **Agente CLI / Desktop / SDK en Python o TS:** comando `/home/alnar/Projects/MCP_DEBChrome/bin/debchrome` con argumento `mcp`
+- **O autoinyectar en los agentes locales instalados / en un archivo arbitrario:**
+  ```bash
+  /home/alnar/Projects/MCP_DEBChrome/bin/debchrome sync-agents
+  # O hacia cualquier otro cliente MCP nuevo:
+  /home/alnar/Projects/MCP_DEBChrome/bin/debchrome sync-agents --target /ruta/a/otro-agente/mcp.json
+  ```

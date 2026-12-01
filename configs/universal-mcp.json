@@ -1,0 +1,25 @@
+{
+  "_comment": "Plantillas universales para conectar CUALQUIER agente al MCP propio de la extensión DEBChrome",
+  "1_streamable_http_modern_agents": {
+    "mcpServers": {
+      "debchrome": {
+        "url": "http://127.0.0.1:19222/mcp"
+      }
+    }
+  },
+  "2_sse_legacy_and_workflow_agents": {
+    "mcpServers": {
+      "debchrome": {
+        "url": "http://127.0.0.1:19222/sse"
+      }
+    }
+  },
+  "3_stdio_universal_any_cli_or_sdk": {
+    "mcpServers": {
+      "debchrome": {
+        "command": "/home/alnar/Projects/MCP_DEBChrome/bin/debchrome",
+        "args": ["mcp"]
+      }
+    }
+  }
+}
