@@ -1,0 +1,2109 @@
+# MCP_DEBChrome Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Construir `MCP_DEBChrome` — una extensión de Google Chrome (Manifest V3) y un Hub MCP local multiplexado que permiten a múltiples agentes (`agy`, `claude`, `opencode` y posteriores) controlar simultáneamente el navegador Chrome real del usuario en segundo plano usando el Árbol de Accesibilidad y eventos CDP nativos (`isTrusted: true`).
+
+**Architecture:** Una extensión MV3 (`extension/`) mantiene un WebSocket persistente (asistido por un documento `offscreen`) hacia un Hub local en Node.js/TypeScript (`hub/` en `127.0.0.1:19222`). El Hub expone un endpoint MCP Streamable HTTP (`/mcp`) con aislamiento de pestaña por sesión para múltiples agentes concurrentes, un proxy `stdio` opcional para clientes legados y un script idempotente (`scripts/sync-agents.mjs`) que registra el servidor en Antigravity, Claude Code y OpenCode.
+
+**Tech Stack:** Node.js `>= 22` (`v26.13.1`), TypeScript `5.8+`, `@modelcontextprotocol/sdk`, `ws`, `zod`, `vitest`, Chrome Extension Manifest V3 (`chrome.debugger` CDP `1.3`, `chrome.tabs`, `chrome.tabGroups`, `chrome.offscreen`).
+
+## Global Constraints
+
+- Plataforma: Linux (Omarchy / Arch Linux), Google Chrome `>= 144` o Chromium `>= 144`, Node.js `>= 22`.
+- Escucha exclusiva en `127.0.0.1` (puerto por defecto `19222`, configurable por `DEBCHROME_PORT`).
+- Transporte primario MCP: Streamable HTTP en `http://127.0.0.1:19222/mcp` + adaptador `stdio` en `hub/dist/stdio-proxy.js`.
+- Prohibido usar selectores CSS específicos de sitios web (LinkedIn, WhatsApp, Facebook); toda acción sobre elementos usa referencias `ref` (`e1`, `e2`...) respaldadas por `backendDOMNodeId` del Árbol de Accesibilidad.
+- Ejecución en segundo plano por defecto (`active: false`) agrupando pestañas de agentes en el grupo `DEBChrome` (`purple`), sin robar foco del escritorio.
+- Bloqueo obligatorio en Hub y Extensión de esquemas internos (`chrome://`, `chrome-extension://`, `edge://`, `about:`, `file://`) y dominios en `DEBCHROME_BLOCKED_DOMAINS`.
+
+---
+
+## Mapa de Archivos del Proyecto
+
+```text
+/home/alnar/Projects/MCP_DEBChrome/
+├── .env.example                        # Variables de entorno documentadas (ya creado)
+├── .gitignore                          # Exclusiones de git (ya creado)
+├── configs/                            # Plantillas de configuración por agente y systemd (ya creadas)
+│   ├── agy.mcp_config.json
+│   ├── claude.mcp.json
+│   ├── opencode.json
+│   ├── stdio-fallback.mcp.json
+│   └── debchrome-hub.service
+├── hub/
+│   ├── package.json                    # Dependencias del Hub MCP y scripts de build/test
+│   ├── tsconfig.json                   # Configuración TypeScript NodeNext ESM
+│   ├── src/
+│   │   ├── protocol.ts                 # Configuración, validación de URLs/dominios y tipos JSON-RPC
+│   │   ├── token.ts                    # Generación/lectura segura de .debchrome-token (0600)
+│   │   ├── bridge.ts                   # Servidor WS /ext + correlación RPC + tabla ref->backendDOMNodeId
+│   │   ├── tools.ts                    # Registro de las 13 herramientas MCP sobre McpServer
+│   │   ├── index.ts                    # Servidor HTTP (:19222) con /health, /mcp y upgrade WS /ext
+│   │   └── stdio-proxy.ts             # Puente Stdio <-> Streamable HTTP para clientes heredados
+│   └── test/
+│       ├── security-and-token.test.ts  # Tests de bloqueo de URLs/dominios y token seguro
+│       ├── bridge.test.ts              # Tests de auth WS, RPC concurrente y mapa de refs por pestaña
+│       └── sync-agents.test.ts         # Tests de fusión idempotente de configs de agentes
+├── extension/
+│   ├── manifest.json                   # Manifest V3 de la extensión Chrome
+│   ├── offscreen.html                  # Documento offscreen para latido MV3
+│   ├── offscreen.js                    # Ping cada 20s para mantener activo el Service Worker
+│   ├── background.js                   # Cliente WS + chrome.debugger CDP 1.3 + grupo DEBChrome
+│   ├── popup.html                      # UI de emparejamiento de token, estado y botón Pausar
+│   └── popup.js                        # Lógica del popup conectada a chrome.storage.local
+├── scripts/
+│   └── sync-agents.mjs                 # Inyector no destructivo para agy, claude y opencode
+└── bin/
+    └── debchrome                       # CLI: start | stop | status | token | sync-agents | install-service
+```
+
+---
+
+### Task 1: Base del Hub, Seguridad de Dominios y Gestión de Token
+
+**Files:**
+- Create: `hub/package.json`
+- Create: `hub/tsconfig.json`
+- Create: `hub/src/protocol.ts`
+- Create: `hub/src/token.ts`
+- Test: `hub/test/security-and-token.test.ts`
+
+**Interfaces:**
+- Produces:
+  - `loadConfig(env?: NodeJS.ProcessEnv): HubConfig`
+  - `assertAllowedUrl(rawUrl: string, blockedDomains: string[]): URL`
+  - `ensureAuthToken(tokenFilePath: string): string`
+  - `verifyTokenConstantTime(expected: string, candidate: string): boolean`
+  - Types: `HubConfig`, `ExtensionRequest`, `ExtensionResponse`, `SnapshotNode`, `RefTarget`
+
+- [ ] **Step 1: Crear `hub/package.json` y `hub/tsconfig.json` e instalar dependencias**
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/hub/package.json`:
+
+```json
+{
+  "name": "@debchrome/hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.18.0",
+    "ws": "^8.18.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@types/ws": "^8.18.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}
+```
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/hub/tsconfig.json`:
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "rootDir": "src",
+    "outDir": "dist",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "declaration": true
+  },
+  "include": ["src/**/*.ts"]
+}
+```
+
+Instalar paquetes:
+```bash
+cd /home/alnar/Projects/MCP_DEBChrome/hub && npm install
+```
+
+- [ ] **Step 2: Escribir el test fallido en `hub/test/security-and-token.test.ts`**
+
+```typescript
+import { describe, it, expect } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { assertAllowedUrl, loadConfig } from "../src/protocol.js";
+import { ensureAuthToken, verifyTokenConstantTime } from "../src/token.js";
+
+describe("URL & domain security policy", () => {
+  const blocked = ["bcp.com.pe", "interbank.pe", "accounts.google.com"];
+
+  it("allows standard https URLs like WhatsApp Web and LinkedIn", () => {
+    expect(assertAllowedUrl("https://web.whatsapp.com/", blocked).hostname).toBe("web.whatsapp.com");
+    expect(assertAllowedUrl("https://www.linkedin.com/feed/", blocked).hostname).toBe("www.linkedin.com");
+  });
+
+  it("blocks internal browser schemes and file URLs", () => {
+    expect(() => assertAllowedUrl("chrome://extensions", blocked)).toThrow(/blocked scheme/i);
+    expect(() => assertAllowedUrl("chrome-extension://abcd/popup.html", blocked)).toThrow(/blocked scheme/i);
+    expect(() => assertAllowedUrl("file:///etc/passwd", blocked)).toThrow(/blocked scheme/i);
+  });
+
+  it("blocks exact domains and subdomains in blocklist", () => {
+    expect(() => assertAllowedUrl("https://bcp.com.pe/login", blocked)).toThrow(/blocked domain/i);
+    expect(() => assertAllowedUrl("https://banca.bcp.com.pe/", blocked)).toThrow(/blocked domain/i);
+    expect(() => assertAllowedUrl("https://accounts.google.com/signin", blocked)).toThrow(/blocked domain/i);
+  });
+
+  it("loads defaults cleanly from environment", () => {
+    const cfg = loadConfig({});
+    expect(cfg.host).toBe("127.0.0.1");
+    expect(cfg.port).toBe(19222);
+    expect(cfg.groupTitle).toBe("DEBChrome");
+  });
+});
+
+describe("Local pairing token", () => {
+  it("creates a 64-char hex token with 0600 permissions and reuses it", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "debchrome-tok-"));
+    const tokenPath = path.join(dir, ".debchrome-token");
+
+    const first = ensureAuthToken(tokenPath);
+    const second = ensureAuthToken(tokenPath);
+    const mode = fs.statSync(tokenPath).mode & 0o777;
+
+    expect(first).toMatch(/^[0-9a-f]{64}$/);
+    expect(second).toBe(first);
+    expect(mode).toBe(0o600);
+    expect(verifyTokenConstantTime(first, first)).toBe(true);
+    expect(verifyTokenConstantTime(first, "wrong")).toBe(false);
+  });
+});
+```
+
+- [ ] **Step 3: Ejecutar el test y verificar que falla**
+
+Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Expected: FAIL (`Cannot find module '../src/protocol.js'`).
+
+- [ ] **Step 4: Implementar `hub/src/protocol.ts` y `hub/src/token.ts`**
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/protocol.ts`:
+
+```typescript
+export interface HubConfig {
+  host: string;
+  port: number;
+  groupTitle: string;
+  groupColor: "grey" | "blue" | "red" | "yellow" | "green" | "pink" | "purple" | "cyan" | "orange";
+  blockedDomains: string[];
+  cmdTimeoutMs: number;
+}
+
+export interface ExtensionRequest {
+  id: string;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface ExtensionResponse {
+  id: string;
+  ok: boolean;
+  result?: unknown;
+  error?: {
+    code: string;
+    message: string;
+  };
+}
+
+export interface SnapshotNode {
+  role: string;
+  name: string;
+  value?: string;
+  description?: string;
+  focused?: boolean;
+  disabled?: boolean;
+  backendDOMNodeId: number;
+}
+
+export interface RefTarget {
+  tabId: number;
+  backendDOMNodeId: number;
+  role: string;
+  name: string;
+}
+
+const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
+const DEFAULT_BLOCKED = [
+  "bcp.com.pe",
+  "interbank.pe",
+  "bbva.pe",
+  "scotiabank.com.pe",
+  "sunat.gob.pe",
+  "accounts.google.com",
+];
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): HubConfig {
+  const rawBlocked = env.DEBCHROME_BLOCKED_DOMAINS;
+  const blockedDomains = rawBlocked !== undefined
+    ? rawBlocked.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean)
+    : DEFAULT_BLOCKED;
+
+  return {
+    host: env.DEBCHROME_HOST || "127.0.0.1",
+    port: Number(env.DEBCHROME_PORT || "19222"),
+    groupTitle: env.DEBCHROME_GROUP_TITLE || "DEBChrome",
+    groupColor: (env.DEBCHROME_GROUP_COLOR as HubConfig["groupColor"]) || "purple",
+    blockedDomains,
+    cmdTimeoutMs: Number(env.DEBCHROME_CMD_TIMEOUT_MS || "25000"),
+  };
+}
+
+export function assertAllowedUrl(rawUrl: string, blockedDomains: string[]): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid URL: ${rawUrl}`);
+  }
+
+  if (!ALLOWED_SCHEMES.has(parsed.protocol)) {
+    throw new Error(`Blocked scheme "${parsed.protocol}" in URL "${rawUrl}". Only http/https are permitted.`);
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  for (const domain of blockedDomains) {
+    const clean = domain.toLowerCase();
+    if (host === clean || host.endsWith(`.${clean}`)) {
+      throw new Error(`Blocked domain "${host}" matches security policy "${clean}".`);
+    }
+  }
+
+  return parsed;
+}
+```
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/token.ts`:
+
+```typescript
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+
+export function ensureAuthToken(tokenFilePath: string): string {
+  if (fs.existsSync(tokenFilePath)) {
+    const existing = fs.readFileSync(tokenFilePath, "utf8").trim();
+    if (existing.length >= 32) {
+      fs.chmodSync(tokenFilePath, 0o600);
+      return existing;
+    }
+  }
+
+  fs.mkdirSync(path.dirname(tokenFilePath), { recursive: true });
+  const token = crypto.randomBytes(32).toString("hex");
+  fs.writeFileSync(tokenFilePath, `${token}\n`, { mode: 0o600 });
+  fs.chmodSync(tokenFilePath, 0o600);
+  return token;
+}
+
+export function verifyTokenConstantTime(expected: string, candidate: string): boolean {
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(candidate, "utf8");
+  if (a.length !== b.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(a, b);
+}
+```
+
+- [ ] **Step 5: Ejecutar tests y hacer commit**
+
+Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Expected: PASS (5 tests passing).
+
+```bash
+git -C /home/alnar/Projects/MCP_DEBChrome add hub/package.json hub/package-lock.json hub/tsconfig.json hub/src/protocol.ts hub/src/token.ts hub/test/security-and-token.test.ts
+git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(hub): add protocol policy, URL guard, and local pairing token"
+```
+
+---
+
+### Task 2: Puente WebSocket Multiplexado (`ExtensionBridge`) y Tabla de Referencias A11y
+
+**Files:**
+- Create: `hub/src/bridge.ts`
+- Test: `hub/test/bridge.test.ts`
+
+**Interfaces:**
+- Consumes: `HubConfig`, `ExtensionRequest`, `ExtensionResponse`, `SnapshotNode`, `RefTarget` (`protocol.ts`), `verifyTokenConstantTime` (`token.ts`)
+- Produces:
+  - `class ExtensionBridge`
+    - `attachUpgrade(server: http.Server): void`
+    - `isConnected(): boolean`
+    - `call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T>`
+    - `storeSnapshotRefs(tabId: number, nodes: SnapshotNode[]): Array<SnapshotNode & { ref: string }>`
+    - `resolveRef(tabId: number, ref: string): RefTarget`
+    - `close(): Promise<void>`
+
+- [ ] **Step 1: Escribir el test fallido en `hub/test/bridge.test.ts`**
+
+```typescript
+import { describe, it, expect, afterEach } from "vitest";
+import http from "node:http";
+import { WebSocket } from "ws";
+import { ExtensionBridge } from "../src/bridge.js";
+import { loadConfig } from "../src/protocol.js";
+
+describe("ExtensionBridge WebSocket RPC & A11y ref isolation", () => {
+  let server: http.Server | null = null;
+  let bridge: ExtensionBridge | null = null;
+
+  afterEach(async () => {
+    if (bridge) await bridge.close();
+    if (server) await new Promise<void>((r) => server!.close(() => r()));
+    bridge = null;
+    server = null;
+  });
+
+  it("rejects unauthorized WebSocket connections and non-extension origins", async () => {
+    server = http.createServer();
+    bridge = new ExtensionBridge("secret-token-12345678901234567890", loadConfig({}));
+    bridge.attachUpgrade(server);
+    await new Promise<void>((r) => server!.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+
+    // Bad token
+    await expect(
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/ext?token=bad`, {
+          headers: { Origin: "chrome-extension://abcdefghijklmnop" },
+        });
+        ws.on("open", resolve);
+        ws.on("error", reject);
+      })
+    ).rejects.toThrow();
+
+    // Evil web origin even with right token
+    await expect(
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/ext?token=secret-token-12345678901234567890`, {
+          headers: { Origin: "https://evil.example.com" },
+        });
+        ws.on("open", resolve);
+        ws.on("error", reject);
+      })
+    ).rejects.toThrow();
+  });
+
+  it("multiplexes concurrent calls and isolates refs per tabId", async () => {
+    server = http.createServer();
+    bridge = new ExtensionBridge("secret-token-12345678901234567890", loadConfig({}));
+    bridge.attachUpgrade(server);
+    await new Promise<void>((r) => server!.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+
+    const extWs = new WebSocket(`ws://127.0.0.1:${port}/ext?token=secret-token-12345678901234567890`, {
+      headers: { Origin: "chrome-extension://abcdefghijklmnop" },
+    });
+    await new Promise<void>((r) => extWs.on("open", () => r()));
+
+    extWs.on("message", (raw) => {
+      const req = JSON.parse(raw.toString());
+      setTimeout(() => {
+        extWs.send(JSON.stringify({ id: req.id, ok: true, result: { echoed: req.params } }));
+      }, req.params?.delayMs ?? 5);
+    });
+
+    const [resA, resB] = await Promise.all([
+      bridge.call<{ echoed: { agent: string } }>("tabs.ping", { agent: "agy", delayMs: 25 }),
+      bridge.call<{ echoed: { agent: string } }>("tabs.ping", { agent: "opencode", delayMs: 5 }),
+    ]);
+
+    expect(resA.echoed.agent).toBe("agy");
+    expect(resB.echoed.agent).toBe("opencode");
+
+    // Verify per-tab ref isolation so Agent A and Agent B never overwrite each other's e1
+    const snapTab10 = bridge.storeSnapshotRefs(10, [
+      { role: "button", name: "Comentar", backendDOMNodeId: 501 },
+    ]);
+    const snapTab20 = bridge.storeSnapshotRefs(20, [
+      { role: "textbox", name: "Escribe un mensaje", backendDOMNodeId: 999 },
+    ]);
+
+    expect(snapTab10[0].ref).toBe("e1");
+    expect(snapTab20[0].ref).toBe("e1");
+    expect(bridge.resolveRef(10, "e1").backendDOMNodeId).toBe(501);
+    expect(bridge.resolveRef(20, "e1").backendDOMNodeId).toBe(999);
+
+    extWs.close();
+  });
+});
+```
+
+- [ ] **Step 2: Ejecutar el test y verificar que falla**
+
+Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Expected: FAIL (`Cannot find module '../src/bridge.js'`).
+
+- [ ] **Step 3: Implementar `hub/src/bridge.ts`**
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/bridge.ts`:
+
+```typescript
+import crypto from "node:crypto";
+import http from "node:http";
+import { WebSocketServer, WebSocket } from "ws";
+import {
+  ExtensionRequest,
+  ExtensionResponse,
+  HubConfig,
+  RefTarget,
+  SnapshotNode,
+} from "./protocol.js";
+import { verifyTokenConstantTime } from "./token.js";
+
+interface PendingCall {
+  resolve: (value: unknown) => void;
+  reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+export class ExtensionBridge {
+  private wss: WebSocketServer;
+  private activeSocket: WebSocket | null = null;
+  private pending = new Map<string, PendingCall>();
+  private tabRefs = new Map<number, Map<string, RefTarget>>();
+  private pingTimer: NodeJS.Timeout | null = null;
+
+  constructor(
+    private readonly authToken: string,
+    private readonly config: HubConfig
+  ) {
+    this.wss = new WebSocketServer({ noServer: true });
+    this.wss.on("connection", (ws) => this.handleConnection(ws));
+  }
+
+  public attachUpgrade(server: http.Server): void {
+    server.on("upgrade", (req, socket, head) => {
+      try {
+        const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+        if (url.pathname !== "/ext") {
+          socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+
+        const origin = req.headers.origin || "";
+        if (origin && !origin.startsWith("chrome-extension://")) {
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+
+        const candidate =
+          url.searchParams.get("token") ||
+          (req.headers.authorization?.startsWith("Bearer ")
+            ? req.headers.authorization.slice(7)
+            : "");
+
+        if (!candidate || !verifyTokenConstantTime(this.authToken, candidate)) {
+          socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+
+        this.wss.handleUpgrade(req, socket, head, (ws) => {
+          this.wss.emit("connection", ws, req);
+        });
+      } catch {
+        socket.destroy();
+      }
+    });
+  }
+
+  private handleConnection(ws: WebSocket): void {
+    if (this.activeSocket && this.activeSocket.readyState === WebSocket.OPEN) {
+      this.activeSocket.close(1000, "Replaced by newer extension connection");
+    }
+    this.activeSocket = ws;
+
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.pingTimer = setInterval(() => {
+      if (this.activeSocket?.readyState === WebSocket.OPEN) {
+        this.activeSocket.ping();
+      }
+    }, 20_000);
+
+    ws.on("message", (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as ExtensionResponse;
+        if (!msg.id) return;
+        const entry = this.pending.get(msg.id);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        this.pending.delete(msg.id);
+
+        if (msg.ok) {
+          entry.resolve(msg.result);
+        } else {
+          entry.reject(
+            new Error(`[${msg.error?.code || "EXT_ERR"}] ${msg.error?.message || "Extension error"}`)
+          );
+        }
+      } catch {
+        // Ignore malformed non-RPC frames
+      }
+    });
+
+    ws.on("close", () => {
+      if (this.activeSocket === ws) {
+        this.activeSocket = null;
+      }
+      for (const [id, entry] of this.pending.entries()) {
+        clearTimeout(entry.timer);
+        entry.reject(new Error("Chrome extension disconnected while executing command."));
+        this.pending.delete(id);
+      }
+    });
+  }
+
+  public isConnected(): boolean {
+    return this.activeSocket !== null && this.activeSocket.readyState === WebSocket.OPEN;
+  }
+
+  public async call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    if (!this.isConnected() || !this.activeSocket) {
+      throw new Error(
+        "DEBChrome extension is not connected. Open Chrome, check the DEBChrome icon, and verify the pairing token."
+      );
+    }
+
+    const id = crypto.randomUUID();
+    const payload: ExtensionRequest = { id, method, params };
+
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Timeout (${this.config.cmdTimeoutMs}ms) waiting for "${method}".`));
+      }, this.config.cmdTimeoutMs);
+
+      this.pending.set(id, {
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        timer,
+      });
+
+      this.activeSocket!.send(JSON.stringify(payload), (err) => {
+        if (err) {
+          clearTimeout(timer);
+          this.pending.delete(id);
+          reject(err);
+        }
+      });
+    });
+  }
+
+  public storeSnapshotRefs(
+    tabId: number,
+    nodes: SnapshotNode[]
+  ): Array<SnapshotNode & { ref: string }> {
+    const map = new Map<string, RefTarget>();
+    const enriched = nodes.map((node, index) => {
+      const ref = `e${index + 1}`;
+      map.set(ref, {
+        tabId,
+        backendDOMNodeId: node.backendDOMNodeId,
+        role: node.role,
+        name: node.name,
+      });
+      return { ...node, ref };
+    });
+    this.tabRefs.set(tabId, map);
+    return enriched;
+  }
+
+  public resolveRef(tabId: number, ref: string): RefTarget {
+    const map = this.tabRefs.get(tabId);
+    if (!map) {
+      throw new Error(`No snapshot cached for tabId=${tabId}. Run page_snapshot first.`);
+    }
+    const target = map.get(ref);
+    if (!target) {
+      throw new Error(
+        `Unknown ref="${ref}" on tabId=${tabId}. Run page_snapshot again to refresh element refs.`
+      );
+    }
+    return target;
+  }
+
+  public async close(): Promise<void> {
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    if (this.activeSocket) this.activeSocket.close();
+    await new Promise<void>((resolve) => this.wss.close(() => resolve()));
+  }
+}
+```
+
+- [ ] **Step 4: Ejecutar tests y hacer commit**
+
+Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Expected: PASS (all tests passing).
+
+```bash
+git -C /home/alnar/Projects/MCP_DEBChrome add hub/src/bridge.ts hub/test/bridge.test.ts
+git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(hub): add authenticated WebSocket bridge and per-tab A11y ref table"
+```
+
+---
+
+### Task 3: Herramientas MCP Multi-Agente, Servidor Streamable HTTP y Proxy Stdio
+
+**Files:**
+- Create: `hub/src/tools.ts`
+- Create: `hub/src/index.ts`
+- Create: `hub/src/stdio-proxy.ts`
+
+**Interfaces:**
+- Consumes: `ExtensionBridge` (`bridge.ts`), `HubConfig`, `assertAllowedUrl`, `SnapshotNode` (`protocol.ts`), `ensureAuthToken` (`token.ts`)
+- Produces:
+  - `createAgentMcpServer(bridge: ExtensionBridge, config: HubConfig): McpServer` (cada sesión MCP recibe su propia instancia con `defaultTabId` aislado)
+  - Servidor HTTP en `127.0.0.1:19222` (`/health`, `/mcp`, `/ext`)
+  - Ejecutable `dist/stdio-proxy.js` para clientes `stdio`
+
+- [ ] **Step 1: Implementar `hub/src/tools.ts` con las 13 herramientas MCP y aislamiento de pestaña por sesión**
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/tools.ts`:
+
+```typescript
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { ExtensionBridge } from "./bridge.js";
+import { assertAllowedUrl, HubConfig, SnapshotNode } from "./protocol.js";
+
+export function createAgentMcpServer(bridge: ExtensionBridge, config: HubConfig): McpServer {
+  const server = new McpServer({
+    name: "debchrome",
+    version: "0.1.0",
+  });
+
+  // Cada agente conectado tiene su propio defaultTabId para no pisar a otros agentes
+  let sessionTabId: number | null = null;
+
+  const resolveTabId = (explicit?: number): number => {
+    const id = explicit ?? sessionTabId;
+    if (!id) {
+      throw new Error(
+        "No active tab assigned to this agent session yet. Call tab_open first or pass an explicit tabId from tabs_list."
+      );
+    }
+    return id;
+  };
+
+  server.tool(
+    "tabs_list",
+    "List open Chrome tabs with their tabId, title, URL, and whether they belong to the DEBChrome agent group.",
+    {
+      onlyAgentGroup: z.boolean().optional().default(false),
+    },
+    async ({ onlyAgentGroup }) => {
+      const tabs = await bridge.call("tabs.list", {
+        onlyAgentGroup,
+        groupTitle: config.groupTitle,
+      });
+      return { content: [{ type: "text", text: JSON.stringify(tabs, null, 2) }] };
+    }
+  );
+
+  server.tool(
+    "tab_open",
+    "Open a new tab inside the DEBChrome tab group (in background by default so it never steals focus) and set it as this agent's default tab.",
+    {
+      url: z.string().describe("Full http/https URL to open"),
+      active: z.boolean().optional().default(false).describe("Keep false to work silently in background"),
+    },
+    async ({ url, active }) => {
+      assertAllowedUrl(url, config.blockedDomains);
+      const res = await bridge.call<{ tabId: number; url: string; title: string }>("tabs.open", {
+        url,
+        active,
+        groupTitle: config.groupTitle,
+        groupColor: config.groupColor,
+      });
+      sessionTabId = res.tabId;
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    }
+  );
+
+  server.tool(
+    "tab_close",
+    "Close a tab. Protects personal non-agent tabs unless force=true.",
+    {
+      tabId: z.number().optional(),
+      force: z.boolean().optional().default(false),
+    },
+    async ({ tabId, force }) => {
+      const targetId = resolveTabId(tabId);
+      const res = await bridge.call("tabs.close", {
+        tabId: targetId,
+        force,
+        groupTitle: config.groupTitle,
+      });
+      if (sessionTabId === targetId) sessionTabId = null;
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    }
+  );
+
+  server.tool(
+    "page_navigate",
+    "Navigate a tab to a new URL and wait for initial load.",
+    {
+      url: z.string(),
+      tabId: z.number().optional(),
+    },
+    async ({ url, tabId }) => {
+      assertAllowedUrl(url, config.blockedDomains);
+      const targetId = resolveTabId(tabId);
+      sessionTabId = targetId;
+      const res = await bridge.call("page.navigate", { tabId: targetId, url });
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    }
+  );
+
+  server.tool(
+    "page_snapshot",
+    "Capture the live Accessibility Tree of the tab with stable refs (e1, e2...) resilient to DOM/CSS class changes (ideal for LinkedIn, WhatsApp Web, Facebook, apps).",
+    {
+      tabId: z.number().optional(),
+      interactiveOnly: z.boolean().optional().default(false),
+    },
+    async ({ tabId, interactiveOnly }) => {
+      const targetId = resolveTabId(tabId);
+      sessionTabId = targetId;
+      const raw = await bridge.call<{
+        url: string;
+        title: string;
+        nodes: SnapshotNode[];
+      }>("page.snapshot", {
+        tabId: targetId,
+        interactiveOnly,
+        blockedDomains: config.blockedDomains,
+      });
+
+      assertAllowedUrl(raw.url, config.blockedDomains);
+      const withRefs = bridge.storeSnapshotRefs(targetId, raw.nodes);
+      const lines = withRefs.map((n) => {
+        const parts = [`[${n.ref}] ${n.role}`];
+        if (n.name) parts.push(`"${n.name}"`);
+        if (n.value) parts.push(`value="${n.value}"`);
+        if (n.focused) parts.push("(focused)");
+        if (n.disabled) parts.push("(disabled)");
+        return parts.join(" ");
+      });
+
+      const header = `Tab ${targetId}: ${raw.title}\nURL: ${raw.url}\nElements (${withRefs.length}):\n`;
+      return { content: [{ type: "text", text: header + lines.join("\n") }] };
+    }
+  );
+
+  server.tool(
+    "page_click",
+    "Perform a native CDP mouse click (isTrusted: true) on an element ref from page_snapshot without moving the user's physical cursor.",
+    {
+      ref: z.string().describe("Element reference from page_snapshot, e.g. 'e12'"),
+      tabId: z.number().optional(),
+      doubleClick: z.boolean().optional().default(false),
+    },
+    async ({ ref, tabId, doubleClick }) => {
+      const targetId = resolveTabId(tabId);
+      const resolved = bridge.resolveRef(targetId, ref);
+      const res = await bridge.call("page.click", {
+        tabId: targetId,
+        backendDOMNodeId: resolved.backendDOMNodeId,
+        doubleClick,
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Clicked [${ref}] (${resolved.role} "${resolved.name}"): ${JSON.stringify(res)}`,
+          },
+        ],
+      };
+    }
+  );
+
+  server.tool(
+    "page_type",
+    "Focus an element ref and insert text via native CDP Input.insertText (works with React, Lexical on WhatsApp Web/Facebook, and LinkedIn editors).",
+    {
+      ref: z.string(),
+      text: z.string(),
+      clear: z.boolean().optional().default(false),
+      submit: z.boolean().optional().default(false).describe("Press Enter after typing"),
+      tabId: z.number().optional(),
+    },
+    async ({ ref, text, clear, submit, tabId }) => {
+      const targetId = resolveTabId(tabId);
+      const resolved = bridge.resolveRef(targetId, ref);
+      await bridge.call("page.type", {
+        tabId: targetId,
+        backendDOMNodeId: resolved.backendDOMNodeId,
+        text,
+        clear,
+        submit,
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Typed ${text.length} chars into [${ref}] (${resolved.role} "${resolved.name}")${submit ? " + Enter" : ""}`,
+          },
+        ],
+      };
+    }
+  );
+
+  server.tool(
+    "page_press_key",
+    "Send a native keyboard key press (Enter, Escape, Tab, ArrowDown, ArrowUp, PageDown, Backspace) to the tab.",
+    {
+      key: z.string(),
+      tabId: z.number().optional(),
+    },
+    async ({ key, tabId }) => {
+      const targetId = resolveTabId(tabId);
+      await bridge.call("page.pressKey", { tabId: targetId, key });
+      return { content: [{ type: "text", text: `Pressed key "${key}" on tab ${targetId}` }] };
+    }
+  );
+
+  server.tool(
+    "page_scroll",
+    "Scroll the page up or down in the background using CDP mouseWheel events.",
+    {
+      direction: z.enum(["up", "down"]),
+      amount: z.number().optional().default(600),
+      tabId: z.number().optional(),
+    },
+    async ({ direction, amount, tabId }) => {
+      const targetId = resolveTabId(tabId);
+      await bridge.call("page.scroll", { tabId: targetId, direction, amount });
+      return {
+        content: [{ type: "text", text: `Scrolled ${direction} by ${amount}px on tab ${targetId}` }],
+      };
+    }
+  );
+
+  server.tool(
+    "page_wait_for",
+    "Wait until specific text appears on the page or for a short delay.",
+    {
+      text: z.string().optional(),
+      timeoutMs: z.number().optional().default(10000),
+      tabId: z.number().optional(),
+    },
+    async ({ text, timeoutMs, tabId }) => {
+      const targetId = resolveTabId(tabId);
+      const res = await bridge.call("page.waitFor", { tabId: targetId, text, timeoutMs });
+      return { content: [{ type: "text", text: JSON.stringify(res) }] };
+    }
+  );
+
+  server.tool(
+    "page_screenshot",
+    "Capture a PNG screenshot of the tab via CDP Page.captureScreenshot.",
+    {
+      tabId: z.number().optional(),
+    },
+    async ({ tabId }) => {
+      const targetId = resolveTabId(tabId);
+      const res = await bridge.call<{ dataBase64: string }>("page.screenshot", { tabId: targetId });
+      return {
+        content: [
+          {
+            type: "image",
+            data: res.dataBase64,
+            mimeType: "image/png",
+          },
+        ],
+      };
+    }
+  );
+
+  server.tool(
+    "console_logs",
+    "Read captured console messages and runtime exceptions for the tab (DevTools diagnostics).",
+    {
+      tabId: z.number().optional(),
+      clear: z.boolean().optional().default(false),
+    },
+    async ({ tabId, clear }) => {
+      const targetId = resolveTabId(tabId);
+      const logs = await bridge.call("devtools.console", { tabId: targetId, clear });
+      return { content: [{ type: "text", text: JSON.stringify(logs, null, 2) }] };
+    }
+  );
+
+  server.tool(
+    "network_requests",
+    "Read captured HTTP/XHR/Fetch network requests and status codes for the tab.",
+    {
+      tabId: z.number().optional(),
+      onlyErrors: z.boolean().optional().default(false),
+    },
+    async ({ tabId, onlyErrors }) => {
+      const targetId = resolveTabId(tabId);
+      const reqs = await bridge.call("devtools.network", { tabId: targetId, onlyErrors });
+      return { content: [{ type: "text", text: JSON.stringify(reqs, null, 2) }] };
+    }
+  );
+
+  return server;
+}
+```
+
+- [ ] **Step 2: Implementar `hub/src/index.ts` (Servidor HTTP/MCP multi-sesión) y `hub/src/stdio-proxy.ts`**
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/index.ts`:
+
+```typescript
+import crypto from "node:crypto";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { ExtensionBridge } from "./bridge.js";
+import { loadConfig } from "./protocol.js";
+import { ensureAuthToken } from "./token.js";
+import { createAgentMcpServer } from "./tools.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(__dirname, "..", "..");
+const TOKEN_PATH = path.join(PROJECT_ROOT, ".debchrome-token");
+
+const config = loadConfig(process.env);
+const authToken = ensureAuthToken(TOKEN_PATH);
+const bridge = new ExtensionBridge(authToken, config);
+
+const sessions = new Map<string, StreamableHTTPServerTransport>();
+
+const httpServer = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+
+    if (url.pathname === "/health" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          extensionConnected: bridge.isConnected(),
+          activeAgentSessions: sessions.size,
+          port: config.port,
+        })
+      );
+      return;
+    }
+
+    if (url.pathname === "/mcp") {
+      const sessionId = req.headers["mcp-session-id"] as string | undefined;
+
+      if (sessionId && sessions.has(sessionId)) {
+        const transport = sessions.get(sessionId)!;
+        await transport.handleRequest(req, res);
+        return;
+      }
+
+      if (!sessionId && req.method === "POST") {
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => crypto.randomUUID(),
+          onsessioninitialized: (id) => {
+            sessions.set(id, transport);
+          },
+        });
+
+        transport.onclose = () => {
+          if (transport.sessionId) {
+            sessions.delete(transport.sessionId);
+          }
+        };
+
+        const mcpServer = createAgentMcpServer(bridge, config);
+        await mcpServer.connect(transport);
+        await transport.handleRequest(req, res);
+        return;
+      }
+
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Invalid or expired MCP session" }));
+      return;
+    }
+
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "Not found" }));
+  } catch (err) {
+    res.writeHead(500, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+  }
+});
+
+bridge.attachUpgrade(httpServer);
+
+httpServer.listen(config.port, config.host, () => {
+  console.log(`[DEBChrome Hub] Listening on http://${config.host}:${config.port}/mcp`);
+  console.log(`[DEBChrome Hub] Extension WS endpoint: ws://${config.host}:${config.port}/ext`);
+  console.log(`[DEBChrome Hub] Pairing token file: ${TOKEN_PATH}`);
+});
+
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.on(sig, async () => {
+    await bridge.close();
+    httpServer.close(() => process.exit(0));
+  });
+}
+```
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/stdio-proxy.ts`:
+
+```typescript
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+
+const targetUrl = new URL(process.env.DEBCHROME_MCP_URL || "http://127.0.0.1:19222/mcp");
+const stdio = new StdioServerTransport();
+const httpTransport = new StreamableHTTPClientTransport(targetUrl);
+
+stdio.onmessage = async (msg) => {
+  await httpTransport.send(msg);
+};
+httpTransport.onmessage = async (msg) => {
+  await stdio.send(msg);
+};
+stdio.onclose = async () => {
+  await httpTransport.close();
+  process.exit(0);
+};
+httpTransport.onclose = async () => {
+  await stdio.close();
+  process.exit(0);
+};
+
+await httpTransport.start();
+await stdio.start();
+```
+
+- [ ] **Step 3: Compilar TypeScript y verificar cero errores**
+
+Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm run build && npm test`  
+Expected: Compilación limpia generando `hub/dist/` y todos los tests en verde.
+
+```bash
+git -C /home/alnar/Projects/MCP_DEBChrome add hub/src/tools.ts hub/src/index.ts hub/src/stdio-proxy.ts
+git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(hub): implement multi-session Streamable HTTP MCP server and stdio proxy"
+```
+
+
+---
+
+### Task 4: Extensión de Chrome Manifest V3 (`extension/`)
+
+**Files:**
+- Create: `extension/manifest.json`
+- Create: `extension/offscreen.html`
+- Create: `extension/offscreen.js`
+- Create: `extension/background.js`
+- Create: `extension/popup.html`
+- Create: `extension/popup.js`
+
+**Interfaces:**
+- Consumes: WebSocket endpoint `ws://127.0.0.1:19222/ext?token=<HEX_TOKEN>` y los 13 métodos JSON-RPC emitidos por `hub/src/tools.ts`.
+- Produces: Extensión descomprimida lista para cargarse en `chrome://extensions` con soporte de pestañas en segundo plano (`DEBChrome` group), `Accessibility.getFullAXTree`, eventos `Input.*` (`isTrusted: true`), captura de red/consola y botón de pausa global.
+
+- [ ] **Step 1: Crear `extension/manifest.json`, `extension/offscreen.html` y `extension/offscreen.js`**
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/extension/manifest.json`:
+
+```json
+{
+  "manifest_version": 3,
+  "name": "DEBChrome — Multi-Agent MCP Bridge",
+  "version": "0.1.0",
+  "description": "Puente local estilo Claude-in-Chrome para que Antigravity, Claude Code, OpenCode y otros agentes operen pestañas en segundo plano.",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "storage",
+    "offscreen",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "DEBChrome MCP",
+    "default_popup": "popup.html"
+  }
+}
+```
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/extension/offscreen.html`:
+
+```html
+<!doctype html>
+<html>
+  <head><meta charset="utf-8" /></head>
+  <body>
+    <script src="offscreen.js"></script>
+  </body>
+</html>
+```
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/extension/offscreen.js`:
+
+```javascript
+setInterval(() => {
+  chrome.runtime.sendMessage({ type: "DEBCHROME_KEEPALIVE" }).catch(() => {});
+}, 20000);
+```
+
+- [ ] **Step 2: Crear `extension/background.js` (motor CDP 1.3 + grupo de pestañas + reconexión WS)**
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/extension/background.js`:
+
+```javascript
+const DEFAULT_HUB_WS = "ws://127.0.0.1:19222/ext";
+const MAX_LOG_ENTRIES = 200;
+const INTERACTIVE_ROLES = new Set([
+  "button",
+  "link",
+  "textbox",
+  "searchbox",
+  "combobox",
+  "checkbox",
+  "radio",
+  "menuitem",
+  "tab",
+  "option",
+  "switch",
+]);
+
+let socket = null;
+let attachedTabs = new Set();
+let consoleBuffers = new Map();
+let networkBuffers = new Map();
+
+async function ensureOffscreenKeepalive() {
+  const existing = await chrome.runtime.getContexts({
+    contextTypes: ["OFFSCREEN_DOCUMENT"],
+  });
+  if (existing.length === 0) {
+    await chrome.offscreen.createDocument({
+      url: "offscreen.html",
+      reasons: ["BLOBS"],
+      justification: "Keep local MCP WebSocket bridge alive for background AI agents",
+    });
+  }
+}
+
+async function getSettings() {
+  const data = await chrome.storage.local.get({
+    hubWsUrl: DEFAULT_HUB_WS,
+    token: "",
+    paused: false,
+  });
+  return data;
+}
+
+async function setBadge(state) {
+  const map = {
+    connected: { text: "ON", color: "#16a34a" },
+    paused: { text: "PAUS", color: "#d97706" },
+    disconnected: { text: "OFF", color: "#6b7280" },
+  };
+  const item = map[state] || map.disconnected;
+  await chrome.action.setBadgeText({ text: item.text });
+  await chrome.action.setBadgeBackgroundColor({ color: item.color });
+}
+
+async function connectHub() {
+  const { hubWsUrl, token, paused } = await getSettings();
+  if (paused) {
+    if (socket) socket.close();
+    await detachAllDebuggers();
+    await setBadge("paused");
+    return;
+  }
+  if (!token) {
+    await setBadge("disconnected");
+    return;
+  }
+  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
+  const sep = hubWsUrl.includes("?") ? "&" : "?";
+  const ws = new WebSocket(`${hubWsUrl}${sep}token=${encodeURIComponent(token)}`);
+  socket = ws;
+
+  ws.onopen = () => setBadge("connected");
+  ws.onclose = () => {
+    if (socket === ws) socket = null;
+    setBadge("disconnected");
+  };
+  ws.onerror = () => ws.close();
+  ws.onmessage = async (event) => {
+    let req;
+    try {
+      req = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (!req?.id || !req?.method) return;
+
+    try {
+      const current = await getSettings();
+      if (current.paused) {
+        throw Object.assign(new Error("Extension is paused by user."), { code: "ERR_PAUSED" });
+      }
+      const result = await dispatchRpc(req.method, req.params || {});
+      ws.send(JSON.stringify({ id: req.id, ok: true, result }));
+    } catch (err) {
+      ws.send(
+        JSON.stringify({
+          id: req.id,
+          ok: false,
+          error: {
+            code: err?.code || "ERR_CDP",
+            message: err?.message || String(err),
+          },
+        })
+      );
+    }
+  };
+}
+
+function assertTabUrlSafe(rawUrl, blockedDomains = []) {
+  const u = new URL(rawUrl);
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(`Refusing to attach debugger to restricted scheme: ${u.protocol}`);
+  }
+  const host = u.hostname.toLowerCase();
+  for (const d of blockedDomains) {
+    const clean = d.toLowerCase();
+    if (host === clean || host.endsWith(`.${clean}`)) {
+      throw new Error(`Blocked domain in extension guard: ${host}`);
+    }
+  }
+}
+
+async function ensureDebugger(tabId, blockedDomains = []) {
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.url) assertTabUrlSafe(tab.url, blockedDomains);
+
+  if (!attachedTabs.has(tabId)) {
+    await chrome.debugger.attach({ tabId }, "1.3");
+    attachedTabs.add(tabId);
+    consoleBuffers.set(tabId, []);
+    networkBuffers.set(tabId, []);
+    await chrome.debugger.sendCommand({ tabId }, "DOM.enable");
+    await chrome.debugger.sendCommand({ tabId }, "Accessibility.enable");
+    await chrome.debugger.sendCommand({ tabId }, "Page.enable");
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.enable");
+    await chrome.debugger.sendCommand({ tabId }, "Log.enable");
+    await chrome.debugger.sendCommand({ tabId }, "Network.enable");
+  }
+}
+
+async function detachAllDebuggers() {
+  for (const tabId of Array.from(attachedTabs)) {
+    try {
+      await chrome.debugger.detach({ tabId });
+    } catch {}
+    attachedTabs.delete(tabId);
+  }
+}
+
+chrome.debugger.onDetach.addListener((source) => {
+  if (source.tabId) attachedTabs.delete(source.tabId);
+});
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  const tabId = source.tabId;
+  if (!tabId) return;
+
+  if (method === "Runtime.consoleAPICalled") {
+    const list = consoleBuffers.get(tabId) || [];
+    const text = (params.args || []).map((a) => a.value ?? a.description ?? "").join(" ");
+    list.push({ level: params.type, text, ts: Date.now() });
+    if (list.length > MAX_LOG_ENTRIES) list.shift();
+    consoleBuffers.set(tabId, list);
+  } else if (method === "Log.entryAdded" && params.entry) {
+    const list = consoleBuffers.get(tabId) || [];
+    list.push({ level: params.entry.level, text: params.entry.text, ts: Date.now() });
+    if (list.length > MAX_LOG_ENTRIES) list.shift();
+    consoleBuffers.set(tabId, list);
+  } else if (method === "Network.responseReceived" && params.response) {
+    const list = networkBuffers.get(tabId) || [];
+    list.push({
+      requestId: params.requestId,
+      url: params.response.url,
+      status: params.response.status,
+      mimeType: params.response.mimeType,
+      type: params.type,
+      ts: Date.now(),
+    });
+    if (list.length > MAX_LOG_ENTRIES) list.shift();
+    networkBuffers.set(tabId, list);
+  }
+});
+
+async function findAgentGroupId(windowId, groupTitle) {
+  const groups = await chrome.tabGroups.query({ windowId, title: groupTitle });
+  return groups[0]?.id ?? null;
+}
+
+async function waitForTabComplete(tabId, timeoutMs = 15000) {
+  const current = await chrome.tabs.get(tabId);
+  if (current.status === "complete") return current;
+
+  return new Promise((resolve) => {
+    const timer = setTimeout(async () => {
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve(await chrome.tabs.get(tabId));
+    }, timeoutMs);
+
+    function listener(updatedId, info, tab) {
+      if (updatedId === tabId && info.status === "complete") {
+        clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(listener);
+        resolve(tab);
+      }
+    }
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+}
+
+async function getElementCenter(tabId, backendNodeId) {
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "DOM.scrollIntoViewIfNeeded", { backendNodeId });
+    const { model } = await chrome.debugger.sendCommand({ tabId }, "DOM.getBoxModel", { backendNodeId });
+    const b = model.border;
+    return {
+      x: Math.round((b[0] + b[2] + b[4] + b[6]) / 4),
+      y: Math.round((b[1] + b[3] + b[5] + b[7]) / 4),
+    };
+  } catch {
+    throw new Error(
+      "Stale element reference (element moved or removed from DOM). Run page_snapshot again."
+    );
+  }
+}
+
+async function clickCenter(tabId, x, y, doubleClick = false) {
+  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x,
+    y,
+  });
+  const count = doubleClick ? 2 : 1;
+  for (let i = 1; i <= count; i++) {
+    await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x,
+      y,
+      button: "left",
+      clickCount: i,
+    });
+    await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x,
+      y,
+      button: "left",
+      clickCount: i,
+    });
+  }
+}
+
+const KEY_DEFS = {
+  Enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 },
+  Escape: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 },
+  Tab: { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 },
+  Backspace: { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 },
+  ArrowDown: { key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 },
+  ArrowUp: { key: "ArrowUp", code: "ArrowUp", windowsVirtualKeyCode: 38 },
+  PageDown: { key: "PageDown", code: "PageDown", windowsVirtualKeyCode: 34 },
+  PageUp: { key: "PageUp", code: "PageUp", windowsVirtualKeyCode: 33 },
+};
+
+async function sendNamedKey(tabId, keyName) {
+  const def = KEY_DEFS[keyName] || { key: keyName, code: keyName, windowsVirtualKeyCode: 0 };
+  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+    type: "rawKeyDown",
+    ...def,
+  });
+  if (keyName === "Enter") {
+    await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+      type: "char",
+      text: "\r",
+      ...def,
+    });
+  }
+  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+    type: "keyUp",
+    ...def,
+  });
+}
+
+async function dispatchRpc(method, params) {
+  switch (method) {
+    case "tabs.list": {
+      const allGroups = await chrome.tabGroups.query({ title: params.groupTitle || "DEBChrome" });
+      const agentGroupIds = new Set(allGroups.map((g) => g.id));
+      const tabs = await chrome.tabs.query({});
+      return tabs
+        .map((t) => ({
+          tabId: t.id,
+          title: t.title || "",
+          url: t.url || "",
+          active: Boolean(t.active),
+          inAgentGroup: agentGroupIds.has(t.groupId),
+        }))
+        .filter((t) => (!params.onlyAgentGroup ? true : t.inAgentGroup));
+    }
+
+    case "tabs.open": {
+      const tab = await chrome.tabs.create({
+        url: params.url,
+        active: Boolean(params.active),
+      });
+      const existingGroupId = await findAgentGroupId(tab.windowId, params.groupTitle || "DEBChrome");
+      if (existingGroupId !== null) {
+        await chrome.tabs.group({ groupId: existingGroupId, tabIds: [tab.id] });
+      } else {
+        const gid = await chrome.tabs.group({ tabIds: [tab.id] });
+        await chrome.tabGroups.update(gid, {
+          title: params.groupTitle || "DEBChrome",
+          color: params.groupColor || "purple",
+          collapsed: false,
+        });
+      }
+      const ready = await waitForTabComplete(tab.id);
+      return { tabId: ready.id, url: ready.url || params.url, title: ready.title || "" };
+    }
+
+    case "tabs.close": {
+      const tab = await chrome.tabs.get(params.tabId);
+      const groupId = await findAgentGroupId(tab.windowId, params.groupTitle || "DEBChrome");
+      if (!params.force && tab.groupId !== groupId) {
+        throw new Error(
+          `Tab ${params.tabId} is a personal tab outside group "${params.groupTitle}". Pass force=true to close it.`
+        );
+      }
+      if (attachedTabs.has(params.tabId)) {
+        await chrome.debugger.detach({ tabId: params.tabId }).catch(() => {});
+        attachedTabs.delete(params.tabId);
+      }
+      await chrome.tabs.remove(params.tabId);
+      return { closed: true, tabId: params.tabId };
+    }
+
+    case "page.navigate": {
+      await chrome.tabs.update(params.tabId, { url: params.url });
+      const ready = await waitForTabComplete(params.tabId);
+      return { tabId: ready.id, url: ready.url || params.url, title: ready.title || "" };
+    }
+
+    case "page.snapshot": {
+      await ensureDebugger(params.tabId, params.blockedDomains || []);
+      const tab = await chrome.tabs.get(params.tabId);
+      const { nodes } = await chrome.debugger.sendCommand(
+        { tabId: params.tabId },
+        "Accessibility.getFullAXTree"
+      );
+
+      const cleaned = [];
+      for (const n of nodes || []) {
+        if (n.ignored || !n.backendDOMNodeId) continue;
+        const role = n.role?.value || "";
+        const name = (n.name?.value || "").trim();
+        const value = n.value?.value !== undefined ? String(n.value.value) : undefined;
+        if (!role || role === "none" || role === "generic" || role === "InlineTextBox") continue;
+        if (params.interactiveOnly && !INTERACTIVE_ROLES.has(role)) continue;
+        if (!name && !value && !INTERACTIVE_ROLES.has(role)) continue;
+
+        const props = Object.fromEntries((n.properties || []).map((p) => [p.name, p.value?.value]));
+        cleaned.push({
+          role,
+          name: name.slice(0, 240),
+          value: value ? value.slice(0, 240) : undefined,
+          focused: Boolean(props.focused),
+          disabled: Boolean(props.disabled),
+          backendDOMNodeId: n.backendDOMNodeId,
+        });
+        if (cleaned.length >= 450) break;
+      }
+
+      return {
+        url: tab.url || "",
+        title: tab.title || "",
+        nodes: cleaned,
+      };
+    }
+
+    case "page.click": {
+      await ensureDebugger(params.tabId);
+      const { x, y } = await getElementCenter(params.tabId, params.backendDOMNodeId);
+      await clickCenter(params.tabId, x, y, Boolean(params.doubleClick));
+      return { x, y };
+    }
+
+    case "page.type": {
+      await ensureDebugger(params.tabId);
+      const { x, y } = await getElementCenter(params.tabId, params.backendDOMNodeId);
+      await clickCenter(params.tabId, x, y, false);
+      await chrome.debugger
+        .sendCommand({ tabId: params.tabId }, "DOM.focus", { backendNodeId: params.backendDOMNodeId })
+        .catch(() => {});
+
+      if (params.clear) {
+        await chrome.debugger.sendCommand({ tabId: params.tabId }, "Input.dispatchKeyEvent", {
+          type: "rawKeyDown",
+          key: "a",
+          code: "KeyA",
+          windowsVirtualKeyCode: 65,
+          modifiers: 2,
+        });
+        await chrome.debugger.sendCommand({ tabId: params.tabId }, "Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: "a",
+          code: "KeyA",
+          windowsVirtualKeyCode: 65,
+          modifiers: 2,
+        });
+        await sendNamedKey(params.tabId, "Backspace");
+      }
+
+      await chrome.debugger.sendCommand({ tabId: params.tabId }, "Input.insertText", {
+        text: params.text,
+      });
+
+      if (params.submit) {
+        await sendNamedKey(params.tabId, "Enter");
+      }
+      return { ok: true };
+    }
+
+    case "page.pressKey": {
+      await ensureDebugger(params.tabId);
+      await sendNamedKey(params.tabId, params.key);
+      return { ok: true };
+    }
+
+    case "page.scroll": {
+      await ensureDebugger(params.tabId);
+      const deltaY = params.direction === "up" ? -Math.abs(params.amount || 600) : Math.abs(params.amount || 600);
+      await chrome.debugger.sendCommand({ tabId: params.tabId }, "Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: 400,
+        y: 400,
+        deltaX: 0,
+        deltaY,
+      });
+      return { ok: true };
+    }
+
+    case "page.waitFor": {
+      await ensureDebugger(params.tabId);
+      const start = Date.now();
+      const timeout = params.timeoutMs || 10000;
+      if (!params.text) {
+        await new Promise((r) => setTimeout(r, Math.min(timeout, 5000)));
+        return { matched: true, elapsedMs: Date.now() - start };
+      }
+      while (Date.now() - start < timeout) {
+        const evalRes = await chrome.debugger.sendCommand({ tabId: params.tabId }, "Runtime.evaluate", {
+          expression: `document.body && document.body.innerText.includes(${JSON.stringify(params.text)})`,
+          returnByValue: true,
+        });
+        if (evalRes?.result?.value === true) {
+          return { matched: true, elapsedMs: Date.now() - start };
+        }
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      return { matched: false, elapsedMs: Date.now() - start };
+    }
+
+    case "page.screenshot": {
+      await ensureDebugger(params.tabId);
+      const { data } = await chrome.debugger.sendCommand(
+        { tabId: params.tabId },
+        "Page.captureScreenshot",
+        { format: "png" }
+      );
+      return { dataBase64: data };
+    }
+
+    case "devtools.console": {
+      await ensureDebugger(params.tabId);
+      const logs = consoleBuffers.get(params.tabId) || [];
+      const copy = [...logs];
+      if (params.clear) consoleBuffers.set(params.tabId, []);
+      return copy;
+    }
+
+    case "devtools.network": {
+      await ensureDebugger(params.tabId);
+      const reqs = networkBuffers.get(params.tabId) || [];
+      return params.onlyErrors ? reqs.filter((r) => r.status >= 400) : reqs;
+    }
+
+    default:
+      throw new Error(`Unsupported RPC method: ${method}`);
+  }
+}
+
+chrome.runtime.onInstalled.addListener(async () => {
+  chrome.alarms.create("debchrome-reconnect", { periodInMinutes: 0.4 });
+  await ensureOffscreenKeepalive();
+  await connectHub();
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  chrome.alarms.create("debchrome-reconnect", { periodInMinutes: 0.4 });
+  await ensureOffscreenKeepalive();
+  await connectHub();
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === "debchrome-reconnect") {
+    connectHub();
+  }
+});
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === "DEBCHROME_KEEPALIVE" || msg?.type === "DEBCHROME_RECONNECT") {
+    connectHub().then(() => sendResponse({ connected: Boolean(socket && socket.readyState === WebSocket.OPEN) }));
+    return true;
+  }
+  if (msg?.type === "DEBCHROME_STATUS") {
+    getSettings().then((s) =>
+      sendResponse({
+        connected: Boolean(socket && socket.readyState === WebSocket.OPEN),
+        paused: s.paused,
+        hubWsUrl: s.hubWsUrl,
+      })
+    );
+    return true;
+  }
+});
+
+ensureOffscreenKeepalive().then(connectHub);
+```
+
+- [ ] **Step 3: Crear `extension/popup.html` y `extension/popup.js`**
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/extension/popup.html`:
+
+```html
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body {
+        width: 320px;
+        font-family: system-ui, -apple-system, sans-serif;
+        margin: 14px;
+        color: #111827;
+      }
+      h2 { margin: 0 0 8px; font-size: 15px; }
+      .status {
+        padding: 6px 10px;
+        border-radius: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        margin-bottom: 12px;
+      }
+      .ok { background: #dcfce7; color: #166534; }
+      .warn { background: #fef3c7; color: #92400e; }
+      .off { background: #f3f4f6; color: #374151; }
+      label { display: block; font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+      input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 6px 8px;
+        margin-bottom: 10px;
+        border: 1px solid #d1d5db;
+        border-radius: 6px;
+        font-family: monospace;
+        font-size: 12px;
+      }
+      .row { display: flex; gap: 8px; }
+      button {
+        flex: 1;
+        padding: 7px 10px;
+        border: 0;
+        border-radius: 6px;
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 12px;
+      }
+      #saveBtn { background: #4f46e5; color: white; }
+      #pauseBtn { background: #e5e7eb; color: #111827; }
+    </style>
+  </head>
+  <body>
+    <h2>DEBChrome Multi-Agent Bridge</h2>
+    <div id="statusBox" class="status off">Comprobando estado...</div>
+
+    <label for="wsInput">Hub WebSocket</label>
+    <input id="wsInput" type="text" value="ws://127.0.0.1:19222/ext" />
+
+    <label for="tokenInput">Pairing Token (./bin/debchrome token)</label>
+    <input id="tokenInput" type="password" placeholder="Pega el token hex de 64 caracteres" />
+
+    <div class="row">
+      <button id="saveBtn">Guardar y Conectar</button>
+      <button id="pauseBtn">Pausar</button>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
+```
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/extension/popup.js`:
+
+```javascript
+const statusBox = document.getElementById("statusBox");
+const wsInput = document.getElementById("wsInput");
+const tokenInput = document.getElementById("tokenInput");
+const saveBtn = document.getElementById("saveBtn");
+const pauseBtn = document.getElementById("pauseBtn");
+
+async function refreshUi() {
+  const stored = await chrome.storage.local.get({
+    hubWsUrl: "ws://127.0.0.1:19222/ext",
+    token: "",
+    paused: false,
+  });
+  wsInput.value = stored.hubWsUrl;
+  tokenInput.value = stored.token;
+  pauseBtn.textContent = stored.paused ? "Reanudar Agentes" : "Pausar Agentes";
+
+  const status = await chrome.runtime.sendMessage({ type: "DEBCHROME_STATUS" });
+  if (stored.paused) {
+    statusBox.className = "status warn";
+    statusBox.textContent = "Pausado manualmente (debuggers desconectados)";
+  } else if (status?.connected) {
+    statusBox.className = "status ok";
+    statusBox.textContent = "Conectado al Hub MCP local";
+  } else {
+    statusBox.className = "status off";
+    statusBox.textContent = "Desconectado (verifica Hub y Token)";
+  }
+}
+
+saveBtn.addEventListener("click", async () => {
+  await chrome.storage.local.set({
+    hubWsUrl: wsInput.value.trim(),
+    token: tokenInput.value.trim(),
+    paused: false,
+  });
+  await chrome.runtime.sendMessage({ type: "DEBCHROME_RECONNECT" });
+  setTimeout(refreshUi, 250);
+});
+
+pauseBtn.addEventListener("click", async () => {
+  const { paused } = await chrome.storage.local.get({ paused: false });
+  await chrome.storage.local.set({ paused: !paused });
+  await chrome.runtime.sendMessage({ type: "DEBCHROME_RECONNECT" });
+  setTimeout(refreshUi, 250);
+});
+
+refreshUi();
+```
+
+- [ ] **Step 4: Validar sintaxis JS de la extensión y hacer commit**
+
+Run:
+```bash
+node --check /home/alnar/Projects/MCP_DEBChrome/extension/background.js
+node --check /home/alnar/Projects/MCP_DEBChrome/extension/popup.js
+node --check /home/alnar/Projects/MCP_DEBChrome/extension/offscreen.js
+```
+Expected: Salida vacía con código `0`.
+
+```bash
+git -C /home/alnar/Projects/MCP_DEBChrome add extension/
+git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(extension): add Chrome MV3 multi-agent bridge with A11y tree and CDP input"
+```
+
+---
+
+### Task 5: Sincronizador Universal de Agentes (`scripts/sync-agents.mjs`) y CLI (`bin/debchrome`)
+
+**Files:**
+- Create: `scripts/sync-agents.mjs`
+- Create: `bin/debchrome`
+- Test: `hub/test/sync-agents.test.ts`
+
+**Interfaces:**
+- Produces:
+  - `syncAgentConfigs({ homeDir, mcpUrl }): Array<{ agent: string; path: string; status: string }>`
+  - Ejecutable `/home/alnar/Projects/MCP_DEBChrome/bin/debchrome` (`start | stop | status | token | sync-agents | install-service`)
+
+- [ ] **Step 1: Escribir el test fallido en `hub/test/sync-agents.test.ts`**
+
+```typescript
+import { describe, it, expect } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { syncAgentConfigs } from "../../scripts/sync-agents.mjs";
+
+describe("syncAgentConfigs non-destructive merge", () => {
+  it("preserves existing MCP servers while injecting debchrome into agy, claude, and opencode", () => {
+    const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "debchrome-home-"));
+    fs.writeFileSync(
+      path.join(fakeHome, ".claude.json"),
+      JSON.stringify({ mcpServers: { simbad: { url: "http://localhost:9861/sse" } } }, null, 2)
+    );
+
+    const results = syncAgentConfigs({
+      homeDir: fakeHome,
+      mcpUrl: "http://127.0.0.1:19222/mcp",
+    });
+
+    expect(results).toHaveLength(3);
+
+    const agyCfg = JSON.parse(
+      fs.readFileSync(path.join(fakeHome, ".gemini", "config", "mcp_config.json"), "utf8")
+    );
+    expect(agyCfg.mcpServers.debchrome.url).toBe("http://127.0.0.1:19222/mcp");
+
+    const claudeCfg = JSON.parse(fs.readFileSync(path.join(fakeHome, ".claude.json"), "utf8"));
+    expect(claudeCfg.mcpServers.simbad.url).toBe("http://localhost:9861/sse");
+    expect(claudeCfg.mcpServers.debchrome).toEqual({
+      type: "http",
+      url: "http://127.0.0.1:19222/mcp",
+    });
+
+    const opencodeCfg = JSON.parse(
+      fs.readFileSync(path.join(fakeHome, ".config", "opencode", "opencode.json"), "utf8")
+    );
+    expect(opencodeCfg.mcp.debchrome).toEqual({
+      type: "remote",
+      url: "http://127.0.0.1:19222/mcp",
+      enabled: true,
+    });
+  });
+});
+```
+
+- [ ] **Step 2: Ejecutar el test y verificar que falla**
+
+Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Expected: FAIL (`Cannot find module '../../scripts/sync-agents.mjs'`).
+
+- [ ] **Step 3: Implementar `scripts/sync-agents.mjs` y `bin/debchrome`**
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/scripts/sync-agents.mjs`:
+
+```javascript
+#!/usr/bin/env node
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+function readJsonSafe(filePath) {
+  if (!fs.existsSync(filePath)) return {};
+  const raw = fs.readFileSync(filePath, "utf8").trim();
+  return raw ? JSON.parse(raw) : {};
+}
+
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.debchrome.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+export function syncAgentConfigs({
+  homeDir = os.homedir(),
+  mcpUrl = process.env.DEBCHROME_MCP_URL || "http://127.0.0.1:19222/mcp",
+} = {}) {
+  const results = [];
+
+  // 1. Antigravity (agy)
+  const agyPath = path.join(homeDir, ".gemini", "config", "mcp_config.json");
+  const agyData = readJsonSafe(agyPath);
+  agyData.mcpServers = agyData.mcpServers || {};
+  agyData.mcpServers.debchrome = { url: mcpUrl };
+  writeJsonAtomic(agyPath, agyData);
+  results.push({ agent: "antigravity (agy)", path: agyPath, status: "updated" });
+
+  // 2. Claude Code
+  const claudePath = path.join(homeDir, ".claude.json");
+  const claudeData = readJsonSafe(claudePath);
+  claudeData.mcpServers = claudeData.mcpServers || {};
+  claudeData.mcpServers.debchrome = { type: "http", url: mcpUrl };
+  writeJsonAtomic(claudePath, claudeData);
+  results.push({ agent: "claude-code", path: claudePath, status: "updated" });
+
+  // 3. OpenCode
+  const opencodePath = path.join(homeDir, ".config", "opencode", "opencode.json");
+  const opencodeData = readJsonSafe(opencodePath);
+  if (!opencodeData.$schema) {
+    opencodeData.$schema = "https://opencode.ai/config.json";
+  }
+  opencodeData.mcp = opencodeData.mcp || {};
+  opencodeData.mcp.debchrome = {
+    type: "remote",
+    url: mcpUrl,
+    enabled: true,
+  };
+  writeJsonAtomic(opencodePath, opencodeData);
+  results.push({ agent: "opencode", path: opencodePath, status: "updated" });
+
+  return results;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const out = syncAgentConfigs();
+  for (const item of out) {
+    console.log(`✓ ${item.agent}: ${item.path}`);
+  }
+}
+```
+
+Crear `/home/alnar/Projects/MCP_DEBChrome/bin/debchrome`:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+PID_FILE="$ROOT_DIR/.debchrome.pid"
+LOG_DIR="$ROOT_DIR/logs"
+TOKEN_FILE="$ROOT_DIR/.debchrome-token"
+PORT="${DEBCHROME_PORT:-19222}"
+
+mkdir -p "$LOG_DIR"
+
+case "${1:-status}" in
+  start)
+    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+      echo "DEBChrome Hub ya está corriendo (PID $(cat "$PID_FILE"))."
+      exit 0
+    fi
+    if [ ! -f "$ROOT_DIR/hub/dist/index.js" ]; then
+      echo "Compilando Hub TypeScript..."
+      (cd "$ROOT_DIR/hub" && npm run build)
+    fi
+    nohup node "$ROOT_DIR/hub/dist/index.js" >>"$LOG_DIR/hub.log" 2>&1 &
+    echo $! >"$PID_FILE"
+    sleep 1
+    echo "✓ DEBChrome Hub iniciado en http://127.0.0.1:$PORT/mcp (PID $(cat "$PID_FILE"))"
+    ;;
+
+  stop)
+    if [ -f "$PID_FILE" ]; then
+      PID="$(cat "$PID_FILE")"
+      kill "$PID" 2>/dev/null || true
+      rm -f "$PID_FILE"
+      echo "✓ DEBChrome Hub detenido."
+    else
+      echo "No hay PID registrado."
+    fi
+    ;;
+
+  status)
+    curl -s "http://127.0.0.1:$PORT/health" || echo '{"ok":false,"reason":"Hub offline"}'
+    echo ""
+    ;;
+
+  token)
+    if [ ! -f "$TOKEN_FILE" ]; then
+      node -e "import('$ROOT_DIR/hub/dist/token.js').then(m => console.log(m.ensureAuthToken('$TOKEN_FILE')))"
+    else
+      cat "$TOKEN_FILE"
+    fi
+    ;;
+
+  sync-agents)
+    node "$ROOT_DIR/scripts/sync-agents.mjs"
+    ;;
+
+  install-service)
+    mkdir -p "$HOME/.config/systemd/user"
+    cp "$ROOT_DIR/configs/debchrome-hub.service" "$HOME/.config/systemd/user/debchrome-hub.service"
+    systemctl --user daemon-reload
+    systemctl --user enable --now debchrome-hub.service
+    echo "✓ Servicio systemd --user 'debchrome-hub.service' activo."
+    ;;
+
+  *)
+    echo "Uso: $0 {start|stop|status|token|sync-agents|install-service}"
+    exit 1
+    ;;
+esac
+```
+
+Dar permisos de ejecución:
+```bash
+chmod +x /home/alnar/Projects/MCP_DEBChrome/bin/debchrome /home/alnar/Projects/MCP_DEBChrome/scripts/sync-agents.mjs
+```
+
+- [ ] **Step 4: Ejecutar todos los tests del proyecto y hacer commit**
+
+Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Expected: PASS en las 3 suites (`security-and-token`, `bridge`, `sync-agents`).
+
+```bash
+git -C /home/alnar/Projects/MCP_DEBChrome add scripts/sync-agents.mjs bin/debchrome hub/test/sync-agents.test.ts
+git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(cli): add multi-agent config sync script and debchrome control CLI"
+```
+
+---
+
+### Task 6: Puesta en Marcha y Verificación E2E en Chrome Real
+
+- [ ] **Step 1: Iniciar el Hub (o activar el servicio `systemd --user`) y obtener el token**
+
+```bash
+/home/alnar/Projects/MCP_DEBChrome/bin/debchrome start
+/home/alnar/Projects/MCP_DEBChrome/bin/debchrome token
+```
+
+- [ ] **Step 2: Cargar la extensión en Google Chrome**
+
+1. Abrir `chrome://extensions` en tu Google Chrome habitual.
+2. Activar **Modo de desarrollador** (esquina superior derecha).
+3. Clic en **Cargar descomprimida** y seleccionar `/home/alnar/Projects/MCP_DEBChrome/extension`.
+4. Abrir el icono de **DEBChrome** en la barra de extensiones, pegar el token mostrado en el paso anterior y pulsar **Guardar y Conectar** (el badge pasará a `ON` en verde).
+
+- [ ] **Step 3: Verificar salud del puente y registrar todos los agentes**
+
+```bash
+/home/alnar/Projects/MCP_DEBChrome/bin/debchrome status
+# Esperado: {"ok":true,"extensionConnected":true,"activeAgentSessions":0,"port":19222}
+
+/home/alnar/Projects/MCP_DEBChrome/bin/debchrome sync-agents
+```
+
+- [ ] **Step 4: Prueba funcional multi-agente (LinkedIn / WhatsApp Web en segundo plano)**
+
+Desde cualquiera de tus agentes (`agy`, `claude` o `opencode`):
+1. Pedirle: *"Usa `debchrome` para listar mis pestañas o abrir `https://web.whatsapp.com` en segundo plano y dime los chats recientes con `page_snapshot`"*.
+2. Confirmar que se crea el grupo morado `DEBChrome` sin robar el foco de tu ventana actual y que `page_snapshot` devuelve las referencias `[e1]`, `[e2]`... listas para operar con `page_click` y `page_type`.

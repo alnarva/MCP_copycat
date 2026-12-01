@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "debchrome": {
+      "url": "http://127.0.0.1:19222/mcp"
+    }
+  }
+}

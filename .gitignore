@@ -1,0 +1,15 @@
+# Dependencies & build output
+node_modules/
+hub/node_modules/
+hub/dist/
+
+# Runtime secrets & state
+.env
+.debchrome-token
+*.pid
+logs/
+*.log
+
+# OS / Editor
+.DS_Store
+*.swp

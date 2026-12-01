@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "debchrome": {
+      "command": "node",
+      "args": [
+        "/home/alnar/Projects/MCP_DEBChrome/hub/dist/stdio-proxy.js"
+      ],
+      "env": {
+        "DEBCHROME_MCP_URL": "http://127.0.0.1:19222/mcp"
+      }
+    }
+  }
+}

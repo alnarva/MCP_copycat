@@ -1,0 +1,15 @@
+[Unit]
+Description=MCP_DEBChrome Multi-Agent Browser Hub
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/alnar/Projects/MCP_DEBChrome/hub
+Environment="PATH=/home/alnar/.local/share/mise/shims:/home/alnar/.local/share/mise/installs/node/latest/bin:/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile=-/home/alnar/Projects/MCP_DEBChrome/.env
+ExecStart=/home/alnar/.local/share/mise/installs/node/latest/bin/node /home/alnar/Projects/MCP_DEBChrome/hub/dist/index.js
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
