@@ -1,5 +1,5 @@
 {
-  "_comment": "Plantillas universales para conectar CUALQUIER agente al MCP propio de la extensión DEBChrome",
+  "_comment": "Plantillas universales para conectar CUALQUIER agente IA al MCP propio de DEBChrome",
   "1_streamable_http_modern_agents": {
     "mcpServers": {
       "debchrome": {
@@ -17,7 +17,7 @@
   "3_stdio_universal_any_cli_or_sdk": {
     "mcpServers": {
       "debchrome": {
-        "command": "/home/alnar/Projects/MCP_DEBChrome/bin/debchrome",
+        "command": "debchrome",
         "args": ["mcp"]
       }
     }

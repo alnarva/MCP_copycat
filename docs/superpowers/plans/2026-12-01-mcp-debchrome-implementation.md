@@ -15,7 +15,7 @@
 - Soporte obligatorio y simultáneo de los **3 transportes universales MCP**:
   1. Streamable HTTP: `http://127.0.0.1:19222/mcp`
   2. Legacy HTTP+SSE: `http://127.0.0.1:19222/sse` + `POST /messages`
-  3. Stdio con auto-arranque del Hub: `/home/alnar/Projects/MCP_DEBChrome/bin/debchrome mcp`
+  3. Stdio con auto-arranque del Hub: `bin/debchrome mcp`
 - Cero lógica acoplada a agentes concretos en el servidor MCP: cualquier cliente MCP estándar se registra dinámicamente mediante `mcpServer.server.getClientVersion()`.
 - Cero selectores CSS quemados de sitios web; toda interacción usa referencias `ref` (`e1`, `e2`...) respaldadas por `backendDOMNodeId` del Árbol de Accesibilidad.
 - Ejecución en segundo plano por defecto (`active: false`) agrupando pestañas en `DEBChrome` (`purple`), bloqueando esquemas internos (`chrome://`, `file://`) y dominios en `DEBCHROME_BLOCKED_DOMAINS`.
@@ -25,7 +25,7 @@
 ## Mapa de Archivos del Proyecto
 
 ```text
-/home/alnar/Projects/MCP_DEBChrome/
+
 ├── .env.example                        # Variables de entorno documentadas (ya creado)
 ├── .gitignore                          # Exclusiones de git (ya creado)
 ├── configs/
@@ -82,7 +82,7 @@
 
 - [ ] **Step 1: Crear `hub/package.json` y `hub/tsconfig.json` e instalar dependencias**
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/hub/package.json`:
+Crear `hub/package.json`:
 
 ```json
 {
@@ -109,7 +109,7 @@ Crear `/home/alnar/Projects/MCP_DEBChrome/hub/package.json`:
 }
 ```
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/hub/tsconfig.json`:
+Crear `hub/tsconfig.json`:
 
 ```json
 {
@@ -130,7 +130,7 @@ Crear `/home/alnar/Projects/MCP_DEBChrome/hub/tsconfig.json`:
 
 Instalar dependencias:
 ```bash
-cd /home/alnar/Projects/MCP_DEBChrome/hub && npm install
+cd hub && npm install
 ```
 
 - [ ] **Step 2: Escribir el test fallido en `hub/test/security-and-token.test.ts`**
@@ -191,12 +191,12 @@ describe("Local pairing token", () => {
 
 - [ ] **Step 3: Ejecutar el test y verificar que falla**
 
-Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Run: `cd hub && npm test`  
 Expected: FAIL (`Cannot find module '../src/protocol.js'`).
 
 - [ ] **Step 4: Implementar `hub/src/protocol.ts` y `hub/src/token.ts`**
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/protocol.ts`:
+Crear `hub/src/protocol.ts`:
 
 ```typescript
 export interface HubConfig {
@@ -300,7 +300,7 @@ export function assertAllowedUrl(rawUrl: string, blockedDomains: string[]): URL 
 }
 ```
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/token.ts`:
+Crear `hub/src/token.ts`:
 
 ```typescript
 import crypto from "node:crypto";
@@ -335,12 +335,12 @@ export function verifyTokenConstantTime(expected: string, candidate: string): bo
 
 - [ ] **Step 5: Ejecutar tests y hacer commit**
 
-Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Run: `cd hub && npm test`  
 Expected: PASS (5 tests passing).
 
 ```bash
-git -C /home/alnar/Projects/MCP_DEBChrome add hub/package.json hub/package-lock.json hub/tsconfig.json hub/src/protocol.ts hub/src/token.ts hub/test/security-and-token.test.ts
-git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(hub): add protocol policy, URL guard, and local pairing token"
+git -C . add hub/package.json hub/package-lock.json hub/tsconfig.json hub/src/protocol.ts hub/src/token.ts hub/test/security-and-token.test.ts
+git -C . commit -m "feat(hub): add protocol policy, URL guard, and local pairing token"
 ```
 
 ---
@@ -450,12 +450,12 @@ describe("ExtensionBridge WebSocket RPC & A11y ref isolation", () => {
 
 - [ ] **Step 2: Ejecutar el test y verificar que falla**
 
-Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Run: `cd hub && npm test`  
 Expected: FAIL (`Cannot find module '../src/bridge.js'`).
 
 - [ ] **Step 3: Implementar `hub/src/bridge.ts`**
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/bridge.ts`:
+Crear `hub/src/bridge.ts`:
 
 ```typescript
 import crypto from "node:crypto";
@@ -654,12 +654,12 @@ export class ExtensionBridge {
 
 - [ ] **Step 4: Ejecutar tests y hacer commit**
 
-Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Run: `cd hub && npm test`  
 Expected: PASS.
 
 ```bash
-git -C /home/alnar/Projects/MCP_DEBChrome add hub/src/bridge.ts hub/test/bridge.test.ts
-git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(hub): add authenticated WebSocket bridge and per-tab A11y ref table"
+git -C . add hub/src/bridge.ts hub/test/bridge.test.ts
+git -C . commit -m "feat(hub): add authenticated WebSocket bridge and per-tab A11y ref table"
 ```
 
 ---
@@ -747,12 +747,12 @@ describe("Universal Multi-Transport MCP Server (/mcp + /sse + /agents)", () => {
 
 - [ ] **Step 2: Ejecutar el test y verificar que falla**
 
-Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Run: `cd hub && npm test`  
 Expected: FAIL (`Cannot find module '../src/server.js'`).
 
 - [ ] **Step 3: Implementar `hub/src/tools.ts`, `hub/src/server.ts`, `hub/src/index.ts` y `hub/src/stdio-proxy.ts`**
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/tools.ts`:
+Crear `hub/src/tools.ts`:
 
 ```typescript
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -1049,7 +1049,7 @@ export function createAgentMcpServer(
 }
 ```
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/server.ts`:
+Crear `hub/src/server.ts`:
 
 ```typescript
 import crypto from "node:crypto";
@@ -1241,7 +1241,7 @@ export function createHubHttpServer(bridge: ExtensionBridge, config: HubConfig) 
 }
 ```
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/index.ts`:
+Crear `hub/src/index.ts`:
 
 ```typescript
 import path from "node:path";
@@ -1275,7 +1275,7 @@ for (const sig of ["SIGINT", "SIGTERM"] as const) {
 }
 ```
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/hub/src/stdio-proxy.ts`:
+Crear `hub/src/stdio-proxy.ts`:
 
 ```typescript
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -1306,12 +1306,12 @@ await stdio.start();
 
 - [ ] **Step 4: Compilar y ejecutar tests verificando ambos protocolos MCP en paralelo**
 
-Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm run build && npm test`  
+Run: `cd hub && npm run build && npm test`  
 Expected: PASS en todas las suites incluyendo `universal-mcp.test.ts`.
 
 ```bash
-git -C /home/alnar/Projects/MCP_DEBChrome add hub/src/tools.ts hub/src/server.ts hub/src/index.ts hub/src/stdio-proxy.ts hub/test/universal-mcp.test.ts
-git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(hub): add universal triple-transport MCP server (/mcp, /sse, stdio) and live agent registry"
+git -C . add hub/src/tools.ts hub/src/server.ts hub/src/index.ts hub/src/stdio-proxy.ts hub/test/universal-mcp.test.ts
+git -C . commit -m "feat(hub): add universal triple-transport MCP server (/mcp, /sse, stdio) and live agent registry"
 ```
 
 
@@ -1333,7 +1333,7 @@ git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(hub): add universal tr
 
 - [ ] **Step 1: Crear `extension/manifest.json`, `extension/offscreen.html` y `extension/offscreen.js`**
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/extension/manifest.json`:
+Crear `extension/manifest.json`:
 
 ```json
 {
@@ -1363,7 +1363,7 @@ Crear `/home/alnar/Projects/MCP_DEBChrome/extension/manifest.json`:
 }
 ```
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/extension/offscreen.html`:
+Crear `extension/offscreen.html`:
 
 ```html
 <!doctype html>
@@ -1375,7 +1375,7 @@ Crear `/home/alnar/Projects/MCP_DEBChrome/extension/offscreen.html`:
 </html>
 ```
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/extension/offscreen.js`:
+Crear `extension/offscreen.js`:
 
 ```javascript
 setInterval(() => {
@@ -1385,7 +1385,7 @@ setInterval(() => {
 
 - [ ] **Step 2: Crear `extension/background.js` (motor CDP 1.3 + Árbol de Accesibilidad + grupo de pestañas)**
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/extension/background.js`:
+Crear `extension/background.js`:
 
 ```javascript
 const DEFAULT_HUB_WS = "ws://127.0.0.1:19222/ext";
@@ -1918,7 +1918,7 @@ ensureOffscreenKeepalive().then(connectHub);
 
 - [ ] **Step 3: Crear `extension/popup.html` y `extension/popup.js` con lista en vivo de agentes conectados y copiador MCP universal**
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/extension/popup.html`:
+Crear `extension/popup.html`:
 
 ```html
 <!doctype html>
@@ -2011,7 +2011,7 @@ Crear `/home/alnar/Projects/MCP_DEBChrome/extension/popup.html`:
 </html>
 ```
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/extension/popup.js`:
+Crear `extension/popup.js`:
 
 ```javascript
 const statusBox = document.getElementById("statusBox");
@@ -2101,7 +2101,7 @@ document.getElementById("copyStdio").addEventListener("click", (e) => {
     {
       mcpServers: {
         debchrome: {
-          command: "/home/alnar/Projects/MCP_DEBChrome/bin/debchrome",
+          command: "bin/debchrome",
           args: ["mcp"],
         },
       },
@@ -2136,15 +2136,15 @@ refreshUi();
 
 Run:
 ```bash
-node --check /home/alnar/Projects/MCP_DEBChrome/extension/background.js
-node --check /home/alnar/Projects/MCP_DEBChrome/extension/popup.js
-node --check /home/alnar/Projects/MCP_DEBChrome/extension/offscreen.js
+node --check extension/background.js
+node --check extension/popup.js
+node --check extension/offscreen.js
 ```
 Expected: Código `0` sin errores.
 
 ```bash
-git -C /home/alnar/Projects/MCP_DEBChrome add extension/
-git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(extension): add Chrome MV3 universal MCP popup with live agent monitor"
+git -C . add extension/
+git -C . commit -m "feat(extension): add Chrome MV3 universal MCP popup with live agent monitor"
 ```
 
 ---
@@ -2209,12 +2209,12 @@ describe("Universal & extensible MCP config injection", () => {
 
 - [ ] **Step 2: Ejecutar el test y verificar que falla**
 
-Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Run: `cd hub && npm test`  
 Expected: FAIL (`Cannot find module '../../scripts/sync-agents.mjs'`).
 
 - [ ] **Step 3: Implementar `scripts/sync-agents.mjs` y `bin/debchrome` (incluyendo el modo `debchrome mcp` auto-iniciable)**
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/scripts/sync-agents.mjs`:
+Crear `scripts/sync-agents.mjs`:
 
 ```javascript
 #!/usr/bin/env node
@@ -2311,7 +2311,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
 }
 ```
 
-Crear `/home/alnar/Projects/MCP_DEBChrome/bin/debchrome`:
+Crear `bin/debchrome`:
 
 ```bash
 #!/usr/bin/env bash
@@ -2409,17 +2409,17 @@ esac
 
 Dar permisos de ejecución:
 ```bash
-chmod +x /home/alnar/Projects/MCP_DEBChrome/bin/debchrome /home/alnar/Projects/MCP_DEBChrome/scripts/sync-agents.mjs
+chmod +x bin/debchrome scripts/sync-agents.mjs
 ```
 
 - [ ] **Step 4: Ejecutar la suite completa de tests y hacer commit**
 
-Run: `cd /home/alnar/Projects/MCP_DEBChrome/hub && npm test`  
+Run: `cd hub && npm test`  
 Expected: PASS en las 4 suites (`security-and-token`, `bridge`, `universal-mcp`, `sync-agents`).
 
 ```bash
-git -C /home/alnar/Projects/MCP_DEBChrome add scripts/sync-agents.mjs bin/debchrome hub/test/sync-agents.test.ts
-git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(cli): add universal debchrome mcp stdio auto-start and extensible agent sync"
+git -C . add scripts/sync-agents.mjs bin/debchrome hub/test/sync-agents.test.ts
+git -C . commit -m "feat(cli): add universal debchrome mcp stdio auto-start and extensible agent sync"
 ```
 
 ---
@@ -2429,14 +2429,14 @@ git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(cli): add universal de
 - [ ] **Step 1: Iniciar el servidor MCP propio de la extensión y copiar el token de emparejamiento**
 
 ```bash
-/home/alnar/Projects/MCP_DEBChrome/bin/debchrome start
-/home/alnar/Projects/MCP_DEBChrome/bin/debchrome token
+bin/debchrome start
+bin/debchrome token
 ```
 
 - [ ] **Step 2: Cargar la extensión en Google Chrome**
 
 1. Abrir `chrome://extensions` en tu Chrome habitual → activar **Modo de desarrollador**.
-2. Clic en **Cargar descomprimida** → seleccionar `/home/alnar/Projects/MCP_DEBChrome/extension`.
+2. Clic en **Cargar descomprimida** → seleccionar `extension`.
 3. Abrir el icono de **DEBChrome** en la barra de extensiones, pegar el token y pulsar **Guardar y Conectar** (badge cambia a `MCP` en verde).
 
 - [ ] **Step 3: Conectar cualquier agente existente o nuevo**
@@ -2444,10 +2444,10 @@ git -C /home/alnar/Projects/MCP_DEBChrome commit -m "feat(cli): add universal de
 Desde el propio Popup de la extensión en Chrome (con los botones de 1 clic) o desde consola:
 - **Agente moderno HTTP:** apuntar a `http://127.0.0.1:19222/mcp`
 - **Agente / Orquestador SSE (Hermes, OpenClaw, n8n, etc.):** apuntar a `http://127.0.0.1:19222/sse`
-- **Agente CLI / Desktop / SDK en Python o TS:** comando `/home/alnar/Projects/MCP_DEBChrome/bin/debchrome` con argumento `mcp`
+- **Agente CLI / Desktop / SDK en Python o TS:** comando `bin/debchrome` con argumento `mcp`
 - **O autoinyectar en los agentes locales instalados / en un archivo arbitrario:**
   ```bash
-  /home/alnar/Projects/MCP_DEBChrome/bin/debchrome sync-agents
+  bin/debchrome sync-agents
   # O hacia cualquier otro cliente MCP nuevo:
-  /home/alnar/Projects/MCP_DEBChrome/bin/debchrome sync-agents --target /ruta/a/otro-agente/mcp.json
+  bin/debchrome sync-agents --target /ruta/a/otro-agente/mcp.json
   ```

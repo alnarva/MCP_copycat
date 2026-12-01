@@ -1,0 +1,15 @@
+[Unit]
+Description=DEBChrome Universal Multi-Agent MCP Hub
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=__REPO_DIR__/hub
+Environment="PATH=__USER_PATH__"
+EnvironmentFile=-__REPO_DIR__/.env
+ExecStart=__NODE_BIN__ __REPO_DIR__/hub/src/index.mjs
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "DEBChrome — Universal Agent MCP",
+  "version": "0.2.0",
+  "description": "Connect any AI agent to your real Chrome browser in the background via its own universal MCP server (HTTP, SSE, and Stdio).",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "storage",
+    "offscreen",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "DEBChrome Universal MCP",
+    "default_popup": "popup.html"
+  }
+}

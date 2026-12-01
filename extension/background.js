@@ -1,0 +1,545 @@
+const DEFAULT_HUB_WS = "ws://127.0.0.1:19222/ext";
+const MAX_LOG_ENTRIES = 200;
+const INTERACTIVE_ROLES = new Set([
+  "button",
+  "link",
+  "textbox",
+  "searchbox",
+  "combobox",
+  "checkbox",
+  "radio",
+  "menuitem",
+  "tab",
+  "option",
+  "switch",
+]);
+
+let socket = null;
+const attachedTabs = new Set();
+const consoleBuffers = new Map();
+const networkBuffers = new Map();
+
+async function ensureOffscreenKeepalive() {
+  const existing = await chrome.runtime.getContexts({
+    contextTypes: ["OFFSCREEN_DOCUMENT"],
+  });
+  if (existing.length === 0) {
+    await chrome.offscreen.createDocument({
+      url: "offscreen.html",
+      reasons: ["BLOBS"],
+      justification: "Keep local universal MCP WebSocket bridge alive for background AI agents",
+    });
+  }
+}
+
+async function getSettings() {
+  return chrome.storage.local.get({
+    hubWsUrl: DEFAULT_HUB_WS,
+    token: "",
+    paused: false,
+  });
+}
+
+async function setBadge(state) {
+  const map = {
+    connected: { text: "MCP", color: "#16a34a" },
+    paused: { text: "PAUS", color: "#d97706" },
+    disconnected: { text: "OFF", color: "#6b7280" },
+  };
+  const item = map[state] || map.disconnected;
+  await chrome.action.setBadgeText({ text: item.text });
+  await chrome.action.setBadgeBackgroundColor({ color: item.color });
+}
+
+async function connectHub() {
+  const { hubWsUrl, token, paused } = await getSettings();
+  if (paused) {
+    if (socket) socket.close();
+    await detachAllDebuggers();
+    await setBadge("paused");
+    return;
+  }
+  if (!token) {
+    await setBadge("disconnected");
+    return;
+  }
+  if (
+    socket &&
+    (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
+  ) {
+    return;
+  }
+
+  const sep = hubWsUrl.includes("?") ? "&" : "?";
+  const ws = new WebSocket(`${hubWsUrl}${sep}token=${encodeURIComponent(token)}`);
+  socket = ws;
+
+  ws.onopen = () => setBadge("connected");
+  ws.onclose = () => {
+    if (socket === ws) socket = null;
+    setBadge("disconnected");
+  };
+  ws.onerror = () => ws.close();
+  ws.onmessage = async (event) => {
+    let req;
+    try {
+      req = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    if (!req?.id || !req?.method) return;
+
+    try {
+      const current = await getSettings();
+      if (current.paused) {
+        throw Object.assign(new Error("Extension is paused by user."), { code: "ERR_PAUSED" });
+      }
+      const result = await dispatchRpc(req.method, req.params || {});
+      ws.send(JSON.stringify({ id: req.id, ok: true, result }));
+    } catch (err) {
+      ws.send(
+        JSON.stringify({
+          id: req.id,
+          ok: false,
+          error: {
+            code: err?.code || "ERR_CDP",
+            message: err?.message || String(err),
+          },
+        })
+      );
+    }
+  };
+}
+
+function assertTabUrlSafe(rawUrl, blockedDomains = []) {
+  const u = new URL(rawUrl);
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    throw new Error(`Refusing to attach debugger to restricted scheme: ${u.protocol}`);
+  }
+  const host = u.hostname.toLowerCase();
+  for (const d of blockedDomains) {
+    const clean = d.toLowerCase();
+    if (host === clean || host.endsWith(`.${clean}`)) {
+      throw new Error(`Blocked domain in extension guard: ${host}`);
+    }
+  }
+}
+
+async function ensureDebugger(tabId, blockedDomains = []) {
+  const tab = await chrome.tabs.get(tabId);
+  if (tab.url) assertTabUrlSafe(tab.url, blockedDomains);
+
+  if (!attachedTabs.has(tabId)) {
+    await chrome.debugger.attach({ tabId }, "1.3");
+    attachedTabs.add(tabId);
+    consoleBuffers.set(tabId, []);
+    networkBuffers.set(tabId, []);
+    await chrome.debugger.sendCommand({ tabId }, "DOM.enable");
+    await chrome.debugger.sendCommand({ tabId }, "Accessibility.enable");
+    await chrome.debugger.sendCommand({ tabId }, "Page.enable");
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.enable");
+    await chrome.debugger.sendCommand({ tabId }, "Log.enable");
+    await chrome.debugger.sendCommand({ tabId }, "Network.enable");
+  }
+}
+
+async function detachAllDebuggers() {
+  for (const tabId of Array.from(attachedTabs)) {
+    try {
+      await chrome.debugger.detach({ tabId });
+    } catch {}
+    attachedTabs.delete(tabId);
+  }
+}
+
+chrome.debugger.onDetach.addListener((source) => {
+  if (source.tabId) attachedTabs.delete(source.tabId);
+});
+
+chrome.debugger.onEvent.addListener((source, method, params) => {
+  const tabId = source.tabId;
+  if (!tabId) return;
+
+  if (method === "Runtime.consoleAPICalled") {
+    const list = consoleBuffers.get(tabId) || [];
+    const text = (params.args || []).map((a) => a.value ?? a.description ?? "").join(" ");
+    list.push({ level: params.type, text, ts: Date.now() });
+    if (list.length > MAX_LOG_ENTRIES) list.shift();
+    consoleBuffers.set(tabId, list);
+  } else if (method === "Log.entryAdded" && params.entry) {
+    const list = consoleBuffers.get(tabId) || [];
+    list.push({ level: params.entry.level, text: params.entry.text, ts: Date.now() });
+    if (list.length > MAX_LOG_ENTRIES) list.shift();
+    consoleBuffers.set(tabId, list);
+  } else if (method === "Network.responseReceived" && params.response) {
+    const list = networkBuffers.get(tabId) || [];
+    list.push({
+      requestId: params.requestId,
+      url: params.response.url,
+      status: params.response.status,
+      mimeType: params.response.mimeType,
+      type: params.type,
+      ts: Date.now(),
+    });
+    if (list.length > MAX_LOG_ENTRIES) list.shift();
+    networkBuffers.set(tabId, list);
+  }
+});
+
+async function findAgentGroupId(windowId, groupTitle) {
+  const groups = await chrome.tabGroups.query({ windowId, title: groupTitle });
+  return groups[0]?.id ?? null;
+}
+
+async function waitForTabComplete(tabId, timeoutMs = 15000) {
+  const current = await chrome.tabs.get(tabId);
+  if (current.status === "complete") return current;
+
+  return new Promise((resolve) => {
+    const timer = setTimeout(async () => {
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve(await chrome.tabs.get(tabId));
+    }, timeoutMs);
+
+    function listener(updatedId, info, tab) {
+      if (updatedId === tabId && info.status === "complete") {
+        clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(listener);
+        resolve(tab);
+      }
+    }
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+}
+
+async function getElementCenter(tabId, backendNodeId) {
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "DOM.scrollIntoViewIfNeeded", { backendNodeId });
+    const { model } = await chrome.debugger.sendCommand({ tabId }, "DOM.getBoxModel", {
+      backendNodeId,
+    });
+    const b = model.border;
+    return {
+      x: Math.round((b[0] + b[2] + b[4] + b[6]) / 4),
+      y: Math.round((b[1] + b[3] + b[5] + b[7]) / 4),
+    };
+  } catch {
+    throw new Error(
+      "Stale element reference (element moved or removed from DOM). Run page_snapshot again."
+    );
+  }
+}
+
+async function clickCenter(tabId, x, y, doubleClick = false) {
+  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x,
+    y,
+  });
+  const count = doubleClick ? 2 : 1;
+  for (let i = 1; i <= count; i++) {
+    await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x,
+      y,
+      button: "left",
+      clickCount: i,
+    });
+    await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x,
+      y,
+      button: "left",
+      clickCount: i,
+    });
+  }
+}
+
+const KEY_DEFS = {
+  Enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 },
+  Escape: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 },
+  Tab: { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 },
+  Backspace: { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 },
+  ArrowDown: { key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 },
+  ArrowUp: { key: "ArrowUp", code: "ArrowUp", windowsVirtualKeyCode: 38 },
+  PageDown: { key: "PageDown", code: "PageDown", windowsVirtualKeyCode: 34 },
+  PageUp: { key: "PageUp", code: "PageUp", windowsVirtualKeyCode: 33 },
+};
+
+async function sendNamedKey(tabId, keyName) {
+  const def = KEY_DEFS[keyName] || { key: keyName, code: keyName, windowsVirtualKeyCode: 0 };
+  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+    type: "rawKeyDown",
+    ...def,
+  });
+  if (keyName === "Enter") {
+    await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+      type: "char",
+      text: "\r",
+      ...def,
+    });
+  }
+  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+    type: "keyUp",
+    ...def,
+  });
+}
+
+async function dispatchRpc(method, params) {
+  switch (method) {
+    case "tabs.list": {
+      const allGroups = await chrome.tabGroups.query({ title: params.groupTitle || "DEBChrome" });
+      const agentGroupIds = new Set(allGroups.map((g) => g.id));
+      const tabs = await chrome.tabs.query({});
+      return tabs
+        .map((t) => ({
+          tabId: t.id,
+          title: t.title || "",
+          url: t.url || "",
+          active: Boolean(t.active),
+          inAgentGroup: agentGroupIds.has(t.groupId),
+        }))
+        .filter((t) => (!params.onlyAgentGroup ? true : t.inAgentGroup));
+    }
+
+    case "tabs.open": {
+      const tab = await chrome.tabs.create({
+        url: params.url,
+        active: Boolean(params.active),
+      });
+      const existingGroupId = await findAgentGroupId(
+        tab.windowId,
+        params.groupTitle || "DEBChrome"
+      );
+      if (existingGroupId !== null) {
+        await chrome.tabs.group({ groupId: existingGroupId, tabIds: [tab.id] });
+      } else {
+        const gid = await chrome.tabs.group({ tabIds: [tab.id] });
+        await chrome.tabGroups.update(gid, {
+          title: params.groupTitle || "DEBChrome",
+          color: params.groupColor || "purple",
+          collapsed: false,
+        });
+      }
+      const ready = await waitForTabComplete(tab.id);
+      return { tabId: ready.id, url: ready.url || params.url, title: ready.title || "" };
+    }
+
+    case "tabs.close": {
+      const tab = await chrome.tabs.get(params.tabId);
+      const groupId = await findAgentGroupId(tab.windowId, params.groupTitle || "DEBChrome");
+      if (!params.force && tab.groupId !== groupId) {
+        throw new Error(
+          `Tab ${params.tabId} is a personal tab outside group "${params.groupTitle}". Pass force=true to close it.`
+        );
+      }
+      if (attachedTabs.has(params.tabId)) {
+        await chrome.debugger.detach({ tabId: params.tabId }).catch(() => {});
+        attachedTabs.delete(params.tabId);
+      }
+      await chrome.tabs.remove(params.tabId);
+      return { closed: true, tabId: params.tabId };
+    }
+
+    case "page.navigate": {
+      await chrome.tabs.update(params.tabId, { url: params.url });
+      const ready = await waitForTabComplete(params.tabId);
+      return { tabId: ready.id, url: ready.url || params.url, title: ready.title || "" };
+    }
+
+    case "page.snapshot": {
+      await ensureDebugger(params.tabId, params.blockedDomains || []);
+      const tab = await chrome.tabs.get(params.tabId);
+      const { nodes } = await chrome.debugger.sendCommand(
+        { tabId: params.tabId },
+        "Accessibility.getFullAXTree"
+      );
+
+      const cleaned = [];
+      for (const n of nodes || []) {
+        if (n.ignored || !n.backendDOMNodeId) continue;
+        const role = n.role?.value || "";
+        const name = (n.name?.value || "").trim();
+        const value = n.value?.value !== undefined ? String(n.value.value) : undefined;
+        if (!role || role === "none" || role === "generic" || role === "InlineTextBox") continue;
+        if (params.interactiveOnly && !INTERACTIVE_ROLES.has(role)) continue;
+        if (!name && !value && !INTERACTIVE_ROLES.has(role)) continue;
+
+        const props = Object.fromEntries((n.properties || []).map((p) => [p.name, p.value?.value]));
+        cleaned.push({
+          role,
+          name: name.slice(0, 240),
+          value: value ? value.slice(0, 240) : undefined,
+          focused: Boolean(props.focused),
+          disabled: Boolean(props.disabled),
+          backendDOMNodeId: n.backendDOMNodeId,
+        });
+        if (cleaned.length >= 450) break;
+      }
+
+      return {
+        url: tab.url || "",
+        title: tab.title || "",
+        nodes: cleaned,
+      };
+    }
+
+    case "page.click": {
+      await ensureDebugger(params.tabId);
+      const { x, y } = await getElementCenter(params.tabId, params.backendDOMNodeId);
+      await clickCenter(params.tabId, x, y, Boolean(params.doubleClick));
+      return { x, y };
+    }
+
+    case "page.type": {
+      await ensureDebugger(params.tabId);
+      const { x, y } = await getElementCenter(params.tabId, params.backendDOMNodeId);
+      await clickCenter(params.tabId, x, y, false);
+      await chrome.debugger
+        .sendCommand({ tabId: params.tabId }, "DOM.focus", {
+          backendNodeId: params.backendDOMNodeId,
+        })
+        .catch(() => {});
+
+      if (params.clear) {
+        await chrome.debugger.sendCommand({ tabId: params.tabId }, "Input.dispatchKeyEvent", {
+          type: "rawKeyDown",
+          key: "a",
+          code: "KeyA",
+          windowsVirtualKeyCode: 65,
+          modifiers: 2,
+        });
+        await chrome.debugger.sendCommand({ tabId: params.tabId }, "Input.dispatchKeyEvent", {
+          type: "keyUp",
+          key: "a",
+          code: "KeyA",
+          windowsVirtualKeyCode: 65,
+          modifiers: 2,
+        });
+        await sendNamedKey(params.tabId, "Backspace");
+      }
+
+      await chrome.debugger.sendCommand({ tabId: params.tabId }, "Input.insertText", {
+        text: params.text,
+      });
+
+      if (params.submit) {
+        await sendNamedKey(params.tabId, "Enter");
+      }
+      return { ok: true };
+    }
+
+    case "page.pressKey": {
+      await ensureDebugger(params.tabId);
+      await sendNamedKey(params.tabId, params.key);
+      return { ok: true };
+    }
+
+    case "page.scroll": {
+      await ensureDebugger(params.tabId);
+      const deltaY =
+        params.direction === "up"
+          ? -Math.abs(params.amount || 600)
+          : Math.abs(params.amount || 600);
+      await chrome.debugger.sendCommand({ tabId: params.tabId }, "Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: 400,
+        y: 400,
+        deltaX: 0,
+        deltaY,
+      });
+      return { ok: true };
+    }
+
+    case "page.waitFor": {
+      await ensureDebugger(params.tabId);
+      const start = Date.now();
+      const timeout = params.timeoutMs || 10000;
+      if (!params.text) {
+        await new Promise((r) => setTimeout(r, Math.min(timeout, 5000)));
+        return { matched: true, elapsedMs: Date.now() - start };
+      }
+      while (Date.now() - start < timeout) {
+        const evalRes = await chrome.debugger.sendCommand(
+          { tabId: params.tabId },
+          "Runtime.evaluate",
+          {
+            expression: `document.body && document.body.innerText.includes(${JSON.stringify(params.text)})`,
+            returnByValue: true,
+          }
+        );
+        if (evalRes?.result?.value === true) {
+          return { matched: true, elapsedMs: Date.now() - start };
+        }
+        await new Promise((r) => setTimeout(r, 350));
+      }
+      return { matched: false, elapsedMs: Date.now() - start };
+    }
+
+    case "page.screenshot": {
+      await ensureDebugger(params.tabId);
+      const { data } = await chrome.debugger.sendCommand(
+        { tabId: params.tabId },
+        "Page.captureScreenshot",
+        { format: "png" }
+      );
+      return { dataBase64: data };
+    }
+
+    case "devtools.console": {
+      await ensureDebugger(params.tabId);
+      const logs = consoleBuffers.get(params.tabId) || [];
+      const copy = [...logs];
+      if (params.clear) consoleBuffers.set(params.tabId, []);
+      return copy;
+    }
+
+    case "devtools.network": {
+      await ensureDebugger(params.tabId);
+      const reqs = networkBuffers.get(params.tabId) || [];
+      return params.onlyErrors ? reqs.filter((r) => r.status >= 400) : reqs;
+    }
+
+    default:
+      throw new Error(`Unsupported RPC method: ${method}`);
+  }
+}
+
+chrome.runtime.onInstalled.addListener(async () => {
+  chrome.alarms.create("debchrome-reconnect", { periodInMinutes: 0.4 });
+  await ensureOffscreenKeepalive();
+  await connectHub();
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  chrome.alarms.create("debchrome-reconnect", { periodInMinutes: 0.4 });
+  await ensureOffscreenKeepalive();
+  await connectHub();
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === "debchrome-reconnect") {
+    connectHub();
+  }
+});
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === "DEBCHROME_KEEPALIVE" || msg?.type === "DEBCHROME_RECONNECT") {
+    connectHub().then(() =>
+      sendResponse({ connected: Boolean(socket && socket.readyState === WebSocket.OPEN) })
+    );
+    return true;
+  }
+  if (msg?.type === "DEBCHROME_STATUS") {
+    getSettings().then((s) =>
+      sendResponse({
+        connected: Boolean(socket && socket.readyState === WebSocket.OPEN),
+        paused: s.paused,
+        hubWsUrl: s.hubWsUrl,
+      })
+    );
+    return true;
+  }
+});
+
+ensureOffscreenKeepalive().then(connectHub);

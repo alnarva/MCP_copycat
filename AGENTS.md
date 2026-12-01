@@ -1,0 +1,36 @@
+# Instrucciones para Agentes de IA (`AGENTS.md`)
+
+Si un usuario te pide **instalar, configurar o verificar este repositorio (`DEBChrome`)**, sigue exactamente este procedimiento determinista:
+
+## 1. Instalación Automática del Servidor MCP
+
+Ejecuta desde la raíz de este repositorio:
+
+```bash
+./install.sh --sync
+./bin/debchrome start
+./bin/debchrome status
+```
+
+- `./install.sh --sync` verifica Node.js `>= 22`, corre los tests integrados (`npm --prefix hub test`), instala el binario en `~/.local/bin/debchrome`, genera `.debchrome-token` (`0600`) e inyecta de forma no destructiva la entrada `debchrome` en los clientes MCP detectados en el sistema (`~/.gemini/config/mcp_config.json`, `~/.claude.json`, `~/.config/opencode/opencode.json`, `~/.cursor/mcp.json`, `~/.codeium/windsurf/mcp_config.json`).
+- Si necesitas registrarlo en el archivo de configuración de otro agente específico, ejecuta:
+  ```bash
+  ./bin/debchrome sync-agents --target /ruta/al/mcp.json
+  ```
+
+## 2. Único Paso Manual que Debes Indicar al Humano (en Chrome)
+
+Por políticas de seguridad de Google Chrome, ningún proceso externo puede instalar silenciosamente una extensión descomprimida sin intervención del usuario. Si `./bin/debchrome status` devuelve `"extensionConnected": false`, obtén el token con `./bin/debchrome token` y pídele al usuario estos 3 pasos exactos:
+
+1. Abrir `chrome://extensions` en Google Chrome y activar **Modo de desarrollador**.
+2. Pulsar **Cargar descomprimida** y elegir la carpeta `<RUTA_DEL_REPO>/extension`.
+3. Abrir el icono de **DEBChrome** en Chrome, pegar el token mostrado y pulsar **Guardar y Conectar** hasta ver el badge verde **`MCP`**.
+
+Una vez hecho, vuelve a ejecutar `./bin/debchrome status` y confirma que `"extensionConnected": true`.
+
+## 3. Reglas de Uso de las Herramientas `debchrome`
+
+Cuando operes el navegador mediante las herramientas MCP de `debchrome`:
+1. **Trabaja siempre en segundo plano:** Deja `active: false` al llamar a `tab_open` para no interrumpir la ventana activa del usuario.
+2. **Usa referencias del Árbol de Accesibilidad (`ref`), nunca selectores CSS:** Llama primero a `page_snapshot` (puedes usar `interactiveOnly: true` en páginas muy grandes) y pasa la referencia devuelta (`"e1"`, `"e2"`, etc.) a `page_click` o `page_type`.
+3. **Si una página cambia tras un clic o envío:** Vuelve a ejecutar `page_snapshot` para refrescar el mapa de referencias `ref` antes del siguiente clic.

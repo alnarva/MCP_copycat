@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body {
+        width: 350px;
+        font-family: system-ui, -apple-system, sans-serif;
+        margin: 14px;
+        color: #111827;
+      }
+      h2 { margin: 0 0 8px; font-size: 15px; }
+      h3 { margin: 12px 0 6px; font-size: 11px; text-transform: uppercase; color: #4b5563; }
+      .status {
+        padding: 6px 10px;
+        border-radius: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        margin-bottom: 10px;
+      }
+      .ok { background: #dcfce7; color: #166534; }
+      .warn { background: #fef3c7; color: #92400e; }
+      .off { background: #f3f4f6; color: #374151; }
+      label { display: block; font-size: 11px; font-weight: 600; margin-bottom: 3px; }
+      input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 6px 8px;
+        margin-bottom: 8px;
+        border: 1px solid #d1d5db;
+        border-radius: 6px;
+        font-family: monospace;
+        font-size: 11px;
+      }
+      .row { display: flex; gap: 6px; margin-bottom: 6px; }
+      button {
+        flex: 1;
+        padding: 6px 8px;
+        border: 0;
+        border-radius: 6px;
+        cursor: pointer;
+        font-weight: 600;
+        font-size: 11px;
+      }
+      .primary { background: #4f46e5; color: white; }
+      .secondary { background: #e5e7eb; color: #111827; }
+      .copy-btn { background: #eef2ff; color: #3730a3; }
+      .agents-list {
+        background: #f9fafb;
+        border: 1px solid #e5e7eb;
+        border-radius: 6px;
+        padding: 6px 8px;
+        font-size: 11px;
+        max-height: 95px;
+        overflow-y: auto;
+      }
+      .agent-item { display: flex; justify-content: space-between; padding: 2px 0; }
+      .muted { color: #6b7280; }
+    </style>
+  </head>
+  <body>
+    <h2>DEBChrome — Universal MCP</h2>
+    <div id="statusBox" class="status off">Comprobando servidor MCP...</div>
+
+    <h3>Conectar Cualquier Agente (1 clic)</h3>
+    <div class="row">
+      <button id="copyHttp" class="copy-btn">Copiar URL /mcp</button>
+      <button id="copySse" class="copy-btn">Copiar URL /sse</button>
+      <button id="copyStdio" class="copy-btn">Copiar Stdio</button>
+    </div>
+
+    <h3>Agentes Conectados Ahora</h3>
+    <div id="agentsBox" class="agents-list muted">Ningún agente activo</div>
+
+    <h3>Emparejamiento Local</h3>
+    <label for="wsInput">Hub WebSocket</label>
+    <input id="wsInput" type="text" value="ws://127.0.0.1:19222/ext" />
+    <label for="tokenInput">Token (debchrome token)</label>
+    <input id="tokenInput" type="password" placeholder="Token hex de 64 caracteres" />
+
+    <div class="row">
+      <button id="saveBtn" class="primary">Guardar y Conectar</button>
+      <button id="pauseBtn" class="secondary">Pausar Agentes</button>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

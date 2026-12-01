@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Portable symlink resolution (works on Linux, macOS, and WSL)
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+ROOT_DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
+
+if [ -f "$ROOT_DIR/.env" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "$ROOT_DIR/.env"
+  set +a
+fi
+
+PID_FILE="$ROOT_DIR/.debchrome.pid"
+LOG_DIR="$ROOT_DIR/logs"
+TOKEN_FILE="$ROOT_DIR/.debchrome-token"
+PORT="${DEBCHROME_PORT:-19222}"
+HOST="${DEBCHROME_HOST:-127.0.0.1}"
+
+mkdir -p "$LOG_DIR"
+
+is_hub_up() {
+  node -e "fetch('http://${HOST}:${PORT}/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))" 2>/dev/null
+}
+
+start_hub_quiet() {
+  if is_hub_up; then
+    return 0
+  fi
+  nohup node "$ROOT_DIR/hub/src/index.mjs" >>"$LOG_DIR/hub.log" 2>&1 &
+  echo $! >"$PID_FILE"
+  for _ in $(seq 1 25); do
+    if is_hub_up; then
+      return 0
+    fi
+    sleep 0.15
+  done
+}
+
+case "${1:-status}" in
+  mcp)
+    # Universal Stdio mode: auto-starts local Hub if needed and bridges stdin/stdout
+    start_hub_quiet
+    export DEBCHROME_MCP_URL="http://${HOST}:${PORT}/mcp"
+    exec node "$ROOT_DIR/hub/src/stdio-proxy.mjs"
+    ;;
+
+  start)
+    start_hub_quiet
+    echo "✓ DEBChrome Universal MCP Server activo:"
+    echo "  • Streamable HTTP : http://${HOST}:${PORT}/mcp"
+    echo "  • Legacy SSE      : http://${HOST}:${PORT}/sse"
+    echo "  • Stdio command   : debchrome mcp"
+    echo "  • Extension path  : $ROOT_DIR/extension"
+    ;;
+
+  stop)
+    if [ -f "$PID_FILE" ]; then
+      kill "$(cat "$PID_FILE")" 2>/dev/null || true
+      rm -f "$PID_FILE"
+      echo "✓ DEBChrome Hub detenido."
+    else
+      echo "No hay PID activo registrado en $PID_FILE."
+    fi
+    ;;
+
+  status)
+    node -e "fetch('http://${HOST}:${PORT}/health').then(r => r.text()).then(t => console.log(t)).catch(() => console.log(JSON.stringify({ok:false,reason:'Hub offline'})))"
+    ;;
+
+  agents)
+    node -e "fetch('http://${HOST}:${PORT}/agents').then(r => r.text()).then(t => console.log(t)).catch(() => console.log(JSON.stringify({agents:[]})))"
+    ;;
+
+  token)
+    node --input-type=module -e "import { ensureAuthToken } from '$ROOT_DIR/hub/src/token.mjs'; console.log(ensureAuthToken('$TOKEN_FILE'));"
+    ;;
+
+  sync-agents)
+    shift
+    node "$ROOT_DIR/scripts/sync-agents.mjs" "$@"
+    ;;
+
+  install-service)
+    if ! command -v systemctl >/dev/null 2>&1; then
+      echo "systemctl no está disponible en este sistema. Usa 'debchrome start' o el modo 'debchrome mcp' (auto-arranque)."
+      exit 1
+    fi
+    NODE_BIN="$(command -v node)"
+    mkdir -p "$HOME/.config/systemd/user"
+    sed \
+      -e "s|__REPO_DIR__|$ROOT_DIR|g" \
+      -e "s|__NODE_BIN__|$NODE_BIN|g" \
+      -e "s|__USER_PATH__|$PATH|g" \
+      "$ROOT_DIR/configs/debchrome-hub.service.template" \
+      >"$HOME/.config/systemd/user/debchrome-hub.service"
+    systemctl --user daemon-reload
+    systemctl --user enable --now debchrome-hub.service
+    echo "✓ Servicio systemd --user 'debchrome-hub.service' instalado y en ejecución."
+    ;;
+
+  *)
+    echo "Uso: debchrome {mcp|start|stop|status|agents|token|sync-agents [--target archivo.json]|install-service}"
+    exit 1
+    ;;
+esac

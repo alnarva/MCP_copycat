@@ -1,7 +1,7 @@
 # Especificación de Diseño: MCP_DEBChrome (Extensión de Chrome con MCP Universal Propio)
 
 **Fecha:** 2026-12-01  
-**Ubicación del proyecto:** `/home/alnar/Projects/MCP_DEBChrome`  
+**Ubicación del proyecto:** `.`  
 **Estado:** Diseño validado (v2 — MCP Universal Agnóstico de Agente)
 
 ---
@@ -20,7 +20,7 @@ El servidor MCP propio de la extensión **no contiene lógica acoplada a ningún
 | :--- | :--- | :--- |
 | **1. Streamable HTTP** *(MCP 2025-03-26+)* | `http://127.0.0.1:19222/mcp` | Agentes modernos HTTP: Antigravity (`agy`), Claude Code, OpenCode, VS Code, Windsurf, agentes remotos/contenedores locales. |
 | **2. HTTP + SSE** *(MCP 2024-11-05)* | `http://127.0.0.1:19222/sse` *(+ `POST /messages`)* | Agentes de orquestación y clientes SSE: Hermes Agent, OpenClaw, n8n, LangChain, CrewAI, Cline/Cursor SSE. |
-| **3. Stdio Universal** *(Local CLI / SDK)* | `/home/alnar/Projects/MCP_DEBChrome/bin/debchrome mcp` | **Cualquier agente CLI, de escritorio o SDK propio** (Claude Desktop, Codex, Cursor, Zed, Goose, Continue, scripts Python/TS/Rust/Go). Si el Hub no está encendido cuando el agente ejecuta `debchrome mcp`, lo auto-inicia silenciosamente en segundo plano. |
+| **3. Stdio Universal** *(Local CLI / SDK)* | `bin/debchrome mcp` | **Cualquier agente CLI, de escritorio o SDK propio** (Claude Desktop, Codex, Cursor, Zed, Goose, Continue, scripts Python/TS/Rust/Go). Si el Hub no está encendido cuando el agente ejecuta `debchrome mcp`, lo auto-inicia silenciosamente en segundo plano. |
 
 ### Identificación Automática de Agentes (`clientInfo`)
 En el handshake estándar `initialize` de MCP, todo agente envía automáticamente su nombre y versión (`clientInfo: { name, version }`). El servidor MCP de `DEBChrome`:

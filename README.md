@@ -1,41 +1,135 @@
-# MCP_DEBChrome 🌐🔌
+# DEBChrome — Universal Chrome Extension + MCP Server 🌐🔌
 
-Extensión de Google Chrome (**Manifest V3**, estilo *Claude in Chrome*) equipada con **su propio servidor MCP universal local**, diseñada para que **cualquier agente de IA existente o futuro** pueda conectarse y operar tu navegador Chrome real en segundo plano, reutilizando tus sesiones iniciadas (WhatsApp Web, LinkedIn, Facebook, ClickUp, portales web) sin colisiones ni bloqueos.
+**El equivalente abierto y universal a "Claude in Chrome", listo para conectar a *cualquier* agente de IA.**
 
----
-
-## Conectividad 100 % Universal (Cualquier Agente vía MCP Propio)
-
-El servidor MCP integrado en `DEBChrome` no está atado a ningún cliente en particular: expone **simultáneamente los 3 transportes del estándar Model Context Protocol**, por lo que cualquier agente del ecosistema puede conectarse sin adaptadores externos:
-
-| Transporte Estándar MCP | Cómo conectar cualquier agente | Ejemplos compatibles |
-| :--- | :--- | :--- |
-| **1. Streamable HTTP** | `http://127.0.0.1:19222/mcp` | Antigravity (`agy`), Claude Code, OpenCode, VS Code, Windsurf, agentes modernos HTTP. |
-| **2. HTTP + SSE** | `http://127.0.0.1:19222/sse` | Hermes Agent, OpenClaw, n8n, LangChain, CrewAI, Cline/Cursor SSE. |
-| **3. Stdio Universal** | `/home/alnar/Projects/MCP_DEBChrome/bin/debchrome mcp` | Claude Desktop, Codex, Cursor, Zed, Goose, Continue y cualquier script/SDK propio en Python, TS, Go o Rust *(auto-levanta el Hub si está apagado)*. |
-
-Además, directamente desde el **Popup de la extensión en Chrome** puedes:
-- **Copiar en 1 clic** cualquiera de los 3 conectores universales para pegarlo en un agente nuevo.
-- **Ver en vivo qué agentes están conectados ahora mismo** (identificados automáticamente por el handshake estándar `clientInfo` de MCP) y qué pestaña tiene asignada cada uno.
-- **Pausar/Reanudar** el acceso de todos los agentes al instante.
+`DEBChrome` combina una **extensión ligera de Google Chrome (Manifest V3)** con **su propio servidor MCP universal local** (cero dependencias externas de `npm`). Permite que múltiples agentes de IA operen **simultáneamente** tu navegador Chrome real en segundo plano —reutilizando tus sesiones ya iniciadas como WhatsApp Web, LinkedIn, Facebook, ClickUp o portales internos— sin mover tu ratón, sin robarte el foco y sin romperse cuando cambian las clases CSS del DOM.
 
 ---
 
-## Ventajas Clave
+## Características Principales
 
-- **En segundo plano sin robarte el foco:** Abre y controla pestañas con `active: false` agrupadas en `DEBChrome` (`purple`), disparando clics y escritura reales vía Chrome DevTools Protocol (`isTrusted: true`, compatibles con React en LinkedIn y Lexical en WhatsApp Web y Facebook) sin mover tu cursor físico.
-- **Inmune a cambios de DOM:** `page_snapshot` extrae en vivo el **Árbol de Accesibilidad** (`[e1] button "Comentar"`) asociado al `backendDOMNodeId`, sin selectores CSS quemados que se rompan cuando cambian las webs.
-- **Aislamiento multi-agente:** Varios agentes distintos pueden operar distintas pestañas al mismo tiempo sin sobrescribirse referencias ni pestañas activas.
+- **100 % Agnóstico de Agente (Triple Transporte MCP):** Expone a la vez **Streamable HTTP (`/mcp`)**, **HTTP + SSE (`/sse`)** y **Stdio (`debchrome mcp`)**. Cualquier agente presente o futuro se conecta directo sin adaptadores.
+- **Multi-Agente Real en Paralelo:** Varios agentes distintos pueden navegar al mismo tiempo; cada sesión MCP recibe su propio aislamiento de pestaña dentro del grupo morado `DEBChrome` y aparece en vivo en el Popup de la extensión.
+- **Segundo Plano Real (`active: false` + `isTrusted: true`):** Usa `chrome.debugger` (CDP `1.3`) para enviar eventos nativos de ratón y teclado (`Input.dispatchMouseEvent` / `Input.insertText`), compatibles con editores React y Lexical (WhatsApp Web, LinkedIn, Facebook) sin cambiar tu ventana activa.
+- **Inmune a Cambios del DOM:** En lugar de selectores CSS frágiles, `page_snapshot` extrae en vivo el **Árbol de Accesibilidad** (`[e1] button "Comentar"`) enlazado al nodo nativo `backendDOMNodeId`.
+- **Cero Dependencias Externas:** Escrito íntegramente sobre APIs nativas de Node.js `>= 22`. Sin descargas pesadas de `node_modules` ni riesgos de cadena de suministro.
+- **Seguridad Integrada:** Token local (`chmod 600`), validación estricta de origen `chrome-extension://`, bloqueo de esquemas internos (`chrome://`, `file://`) y dominios bancarios configurables, más botón físico **Pausar Agentes** en Chrome.
 
 ---
 
-## Estructura de Documentación y Configuración
+## Arquitectura
 
-| Ruta | Propósito |
+```mermaid
+flowchart LR
+    subgraph AGENTS["Cualquier Agente IA (Presente o Futuro)"]
+        H["Streamable HTTP\n(Antigravity, Claude Code,\nOpenCode, Cursor, VS Code...)"]
+        S["HTTP + SSE\n(Hermes, OpenClaw,\nn8n, LangChain...)"]
+        C["Stdio CLI / SDK\n(Claude Desktop, Codex,\nZed, Python/TS SDKs...)"]
+    end
+
+    H -- "http://127.0.0.1:19222/mcp" --> HUB
+    S -- "http://127.0.0.1:19222/sse" --> HUB
+    C -- "debchrome mcp" --> HUB
+
+    HUB["DEBChrome MCP Hub\n(Node.js >= 22, 0 deps)\n127.0.0.1:19222"]
+    HUB <-- "WebSocket RFC 6455\n/ext (Token + Origin Guard)" --> EXT["Extensión Chrome MV3\n• Popup Monitor de Agentes\n• Offscreen Keep-Alive\n• chrome.debugger CDP 1.3"]
+    EXT <-- "A11y Tree + CDP Input\n(segundo plano)" --> CHROME["Tu Chrome Real\nGrupo: DEBChrome"]
+```
+
+---
+
+## Instalación Rápida (3 Pasos)
+
+> Para instrucciones detalladas por sistema operativo y recetas para cada agente IA, consulta **[INSTALL.md](./INSTALL.md)**.  
+> Si eres un agente IA instalando este repositorio automáticamente, lee **[AGENTS.md](./AGENTS.md)**.
+
+### 1. Instalar y arrancar el servidor MCP
+Requiere **Node.js >= 22** y **Google Chrome / Chromium / Brave**.
+
+```bash
+git clone <URL_DE_ESTE_REPOSITORIO> MCP_DEBChrome
+cd MCP_DEBChrome
+./install.sh
+debchrome start
+```
+*(Asegúrate de que `~/.local/bin` esté en tu `PATH`, o usa `./bin/debchrome`).*
+
+### 2. Cargar la extensión en Chrome
+1. Abre **`chrome://extensions`** en tu navegador Chrome habitual.
+2. Activa **Modo de desarrollador** (esquina superior derecha).
+3. Haz clic en **Cargar descomprimida** (*Load unpacked*) y selecciona la carpeta **`extension/`** de este repositorio.
+4. Haz clic en el icono de **DEBChrome** en la barra de extensiones, pega el token mostrado por `./install.sh` (o ejecuta `debchrome token`) y pulsa **Guardar y Conectar**. El indicador pasará a **`MCP`** en verde.
+
+### 3. Conectar cualquier Agente IA
+
+Puedes copiar el conector en **1 clic** desde el propio Popup de la extensión en Chrome, autodetectar tus agentes instalados:
+
+```bash
+debchrome sync-agents
+```
+
+o usar cualquiera de las **3 entradas universales** en la configuración MCP de cualquier agente:
+
+| Tipo de Agente | Configuración Universal |
 | :--- | :--- |
-| [`configs/universal-mcp.json`](./configs/universal-mcp.json) | **Las 3 plantillas MCP universales** (Streamable HTTP, SSE y Stdio) listas para cualquier agente. |
-| [`docs/superpowers/specs/2026-12-01-mcp-debchrome-design.md`](./docs/superpowers/specs/2026-12-01-mcp-debchrome-design.md) | **Especificación de Diseño (v2)**: arquitectura triple-transporte, registro dinámico `clientInfo`, las 13 tools MCP y modelo de seguridad. |
-| [`docs/superpowers/plans/2026-12-01-mcp-debchrome-implementation.md`](./docs/superpowers/plans/2026-12-01-mcp-debchrome-implementation.md) | **Guía y Plan de Implementación paso a paso**: código completo del servidor MCP, la extensión MV3, tests automatizados y CLI. |
-| [`configs/debchrome-hub.service`](./configs/debchrome-hub.service) | Servicio `systemd --user` para dejar el servidor MCP corriendo automáticamente al iniciar sesión. |
-| [`configs/examples/`](./configs/examples/) | Ejemplos concretos para `agy`, `claude` y `opencode`. |
-| [`.env.example`](./.env.example) | Variables opcionales de puerto, grupo de pestañas y lista de dominios bloqueados. |
+| **Streamable HTTP** *(modernos)* | URL: `http://127.0.0.1:19222/mcp` |
+| **HTTP + SSE** *(workflows / legacy)* | URL: `http://127.0.0.1:19222/sse` |
+| **Stdio** *(cualquier CLI / Desktop / SDK)* | Comando: `debchrome` con argumentos `["mcp"]` *(auto-levanta el Hub si está apagado)* |
+
+---
+
+## Herramientas MCP Expuestas (13 Tools)
+
+| Herramienta | Descripción |
+| :--- | :--- |
+| `tabs_list` | Lista las pestañas abiertas (`tabId`, título, URL y si pertenecen al grupo `DEBChrome`). |
+| `tab_open` | Abre una pestaña en segundo plano (`active: false`) dentro del grupo `DEBChrome` y la asigna a la sesión del agente. |
+| `tab_close` | Cierra una pestaña del grupo (protege tus pestañas personales salvo `force: true`). |
+| `page_navigate` | Navega la pestaña del agente a una nueva URL y espera su carga. |
+| `page_snapshot` | Extrae el Árbol de Accesibilidad en vivo con referencias `[e1]`, `[e2]`... inmunes a cambios de clases CSS. |
+| `page_click` | Hace clic nativo CDP (`isTrusted: true`) sobre un `ref` de `page_snapshot` sin mover tu ratón físico. |
+| `page_type` | Enfoca un `ref` e inserta texto vía `Input.insertText` (compatible con WhatsApp Web, LinkedIn, Facebook y apps React). |
+| `page_press_key` | Envía teclas nativas (`Enter`, `Escape`, `Tab`, `ArrowDown`, `PageDown`, `Backspace`). |
+| `page_scroll` | Desplaza la página arriba/abajo en segundo plano mediante eventos CDP `mouseWheel`. |
+| `page_wait_for` | Espera a que aparezca un texto determinado en la página o transcurra un tiempo. |
+| `page_screenshot` | Devuelve captura PNG de la pestaña como bloque de imagen MCP (`image/png`). |
+| `console_logs` | Devuelve mensajes y errores de consola capturados en tiempo real (diagnóstico DevTools). |
+| `network_requests` | Devuelve peticiones HTTP/XHR/Fetch recientes y sus códigos de estado. |
+
+---
+
+## Comandos del CLI (`debchrome`)
+
+```bash
+debchrome start                              # Inicia el Hub MCP en segundo plano (127.0.0.1:19222)
+debchrome stop                               # Detiene el Hub MCP
+debchrome status                             # Verifica salud y si la extensión de Chrome está conectada
+debchrome agents                             # Muestra en JSON los agentes conectados en este instante
+debchrome token                              # Muestra el token local de emparejamiento
+debchrome mcp                                # Modo Stdio universal (auto-inicia el Hub si está apagado)
+debchrome sync-agents                        # Registra debchrome en agentes locales detectados
+debchrome sync-agents --target ruta/mcp.json # Inyecta debchrome en el JSON de cualquier otro agente
+debchrome install-service                    # Activa auto-arranque con systemd --user (Linux)
+```
+
+---
+
+## Estructura del Repositorio
+
+```text
+MCP_DEBChrome/
+├── extension/              # Extensión Chrome Manifest V3 lista para "Cargar descomprimida"
+├── hub/                    # Servidor MCP universal sin dependencias externas + suite de tests
+├── bin/debchrome           # CLI multiplataforma (Linux, macOS, WSL)
+├── scripts/sync-agents.mjs # Auto-registro no destructivo e inyector genérico --target
+├── configs/                # Plantillas MCP universales y plantilla systemd
+├── install.sh              # Instalador y verificador en un solo comando
+├── INSTALL.md              # Guía detallada de instalación para cualquier sistema y agente IA
+└── AGENTS.md               # Instrucciones de auto-instalación para agentes autónomos
+```
+
+---
+
+## Licencia
+
+Distribuido bajo la licencia [MIT](./LICENSE).
