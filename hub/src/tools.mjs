@@ -4,7 +4,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "tabs_list",
     description:
-      "List open Chrome tabs with their tabId, title, URL, and whether they belong to the DEBChrome agent group.",
+      "List open Chrome tabs with their tabId, title, URL, and whether they belong to the Copycat agent group.",
     inputSchema: {
       type: "object",
       properties: {
@@ -16,7 +16,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "tab_open",
     description:
-      "Open a new tab inside the DEBChrome tab group (in background by default so it never steals focus) and set it as this agent's default tab.",
+      "Open a new tab inside the Copycat tab group (in background by default so it never steals focus) and set it as this agent's default tab.",
     inputSchema: {
       type: "object",
       properties: {

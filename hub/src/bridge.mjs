@@ -244,7 +244,7 @@ export class ExtensionBridge {
     if (!this.isConnected() || !this.activePeer) {
       return Promise.reject(
         new Error(
-          "DEBChrome extension is not connected. Open Chrome, click the DEBChrome icon, and verify the pairing token."
+          "Copycat extension is not connected. Open Chrome, click the Copycat icon, and verify the pairing token."
         )
       );
     }

@@ -15,10 +15,10 @@ const bridge = new ExtensionBridge(authToken, config);
 const { httpServer, closeAll } = createHubHttpServer(bridge, config);
 
 httpServer.listen(config.port, config.host, () => {
-  console.log(`[DEBChrome MCP] Streamable HTTP : http://${config.host}:${config.port}/mcp`);
-  console.log(`[DEBChrome MCP] Legacy SSE      : http://${config.host}:${config.port}/sse`);
-  console.log(`[DEBChrome MCP] Connected Agents: http://${config.host}:${config.port}/agents`);
-  console.log(`[DEBChrome MCP] Extension WS    : ws://${config.host}:${config.port}/ext`);
+  console.log(`[Copycat MCP] Streamable HTTP : http://${config.host}:${config.port}/mcp`);
+  console.log(`[Copycat MCP] Legacy SSE      : http://${config.host}:${config.port}/sse`);
+  console.log(`[Copycat MCP] Connected Agents: http://${config.host}:${config.port}/agents`);
+  console.log(`[Copycat MCP] Extension WS    : ws://${config.host}:${config.port}/ext`);
 });
 
 for (const sig of ["SIGINT", "SIGTERM"]) {

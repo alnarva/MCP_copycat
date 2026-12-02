@@ -44,7 +44,7 @@ rl.on("line", (line) => {
               id: parsed.id,
               error: {
                 code: -32603,
-                message: `DEBChrome stdio bridge error: ${err instanceof Error ? err.message : String(err)}`,
+                message: `Copycat stdio bridge error: ${err instanceof Error ? err.message : String(err)}`,
               },
             }) + "\n"
           );

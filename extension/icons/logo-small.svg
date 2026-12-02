@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <title>Copycat — gatito verde (tamaño pequeño)</title>
+  <path d="M3 17 L4 2.5 L14 9 Z" fill="#22c55e" stroke="#14532d" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M29 17 L28 2.5 L18 9 Z" fill="#22c55e" stroke="#14532d" stroke-width="1.5" stroke-linejoin="round"/>
+  <ellipse cx="16" cy="19" rx="14" ry="11.5" fill="#22c55e" stroke="#14532d" stroke-width="1.5"/>
+  <ellipse cx="10.5" cy="18" rx="3" ry="3.5" fill="#052e16"/>
+  <ellipse cx="21.5" cy="18" rx="3" ry="3.5" fill="#052e16"/>
+  <circle cx="11.5" cy="16.6" r="1.2" fill="#fff"/>
+  <circle cx="22.5" cy="16.6" r="1.2" fill="#fff"/>
+  <path d="M14 22.5 L18 22.5 L16 25 Z" fill="#fb7185"/>
+</svg>

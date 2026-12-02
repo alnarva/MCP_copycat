@@ -24,7 +24,9 @@ Por políticas de seguridad de Google Chrome, ningún proceso externo puede inst
 
 1. Abrir `chrome://extensions` en Google Chrome y activar **Modo de desarrollador**.
 2. Pulsar **Cargar descomprimida** y elegir la carpeta `<RUTA_DEL_REPO>/extension`.
-3. Abrir el icono de **DEBChrome** en Chrome, pegar el token mostrado y pulsar **Guardar y Conectar** hasta ver el badge verde **`MCP`**.
+3. *(Normalmente innecesario: `install.sh` ejecuta `debchrome pair`, que deja el token en `extension/pairing.json` y la extensión se conecta sola.)* Si el badge no pasa a verde, abrir el icono de **DEBChrome** en Chrome, pegar el token de `./bin/debchrome token` y pulsar **Guardar y Conectar** hasta ver el badge verde **`MCP`**.
+
+**Alternativa sin clics (Brave / Chromium / Omarchy, no Google Chrome ≥ 137):** con permiso del usuario, ejecuta `./bin/debchrome autoload-extension`. Añade la extensión a `--load-extension` en `~/.config/*-flags.conf` (con respaldo `.debchrome.bak`). Después el usuario debe cerrar y volver a abrir el navegador.
 
 Una vez hecho, vuelve a ejecutar `./bin/debchrome status` y confirma que `"extensionConnected": true`.
 

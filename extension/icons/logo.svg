@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Copycat — gatito verde</title>
+  <defs>
+    <linearGradient id="fur" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4ade80"/>
+      <stop offset="1" stop-color="#16a34a"/>
+    </linearGradient>
+    <linearGradient id="earIn" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fda4af"/>
+      <stop offset="1" stop-color="#fb7185"/>
+    </linearGradient>
+  </defs>
+
+  <!-- ears -->
+  <path d="M20 58 L26 10 Q28 6 32 9 L62 34 Z" fill="url(#fur)" stroke="#14532d" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M108 58 L102 10 Q100 6 96 9 L66 34 Z" fill="url(#fur)" stroke="#14532d" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M30 44 L32 20 L50 35 Z" fill="url(#earIn)"/>
+  <path d="M98 44 L96 20 L78 35 Z" fill="url(#earIn)"/>
+
+  <!-- head -->
+  <ellipse cx="64" cy="74" rx="52" ry="44" fill="url(#fur)" stroke="#14532d" stroke-width="4"/>
+
+  <!-- forehead stripes -->
+  <path d="M56 34 Q58 42 57 47 M64 32 L64 46 M72 34 Q70 42 71 47" stroke="#15803d" stroke-width="4" stroke-linecap="round" fill="none"/>
+
+  <!-- eyes -->
+  <ellipse cx="44" cy="70" rx="10" ry="12" fill="#052e16"/>
+  <ellipse cx="84" cy="70" rx="10" ry="12" fill="#052e16"/>
+  <circle cx="47" cy="65" r="4" fill="#ffffff"/>
+  <circle cx="87" cy="65" r="4" fill="#ffffff"/>
+  <circle cx="41" cy="75" r="2" fill="#ffffff" opacity="0.8"/>
+  <circle cx="81" cy="75" r="2" fill="#ffffff" opacity="0.8"/>
+
+  <!-- cheeks -->
+  <ellipse cx="30" cy="88" rx="8" ry="5" fill="#fecdd3" opacity="0.9"/>
+  <ellipse cx="98" cy="88" rx="8" ry="5" fill="#fecdd3" opacity="0.9"/>
+
+  <!-- nose + mouth -->
+  <path d="M58 83 L70 83 L64 90 Z" fill="#fb7185" stroke="#be123c" stroke-width="1.5" stroke-linejoin="round"/>
+  <path d="M64 90 Q64 97 56 97 M64 90 Q64 97 72 97" stroke="#14532d" stroke-width="3" stroke-linecap="round" fill="none"/>
+
+  <!-- whiskers -->
+  <path d="M22 80 L4 76 M22 88 L4 90 M106 80 L124 76 M106 88 L124 90" stroke="#14532d" stroke-width="3" stroke-linecap="round"/>
+</svg>

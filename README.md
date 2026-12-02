@@ -1,4 +1,8 @@
-# DEBChrome — Universal Chrome Extension + MCP Server 🌐🔌
+<p align="center"><img src="extension/icons/logo.svg" width="128" alt="Copycat, el gatito verde"></p>
+
+# Copycat 🐱 — Universal Chrome Extension + MCP Server
+
+> Proyecto `DEBChrome`. El comando (`debchrome`) y el nombre del servidor MCP (`debchrome`) se mantienen para no romper la configuración de los agentes.
 
 **El equivalente abierto y universal a "Claude in Chrome", listo para conectar a *cualquier* agente de IA.**
 

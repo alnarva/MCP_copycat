@@ -21,7 +21,7 @@ export function loadConfig(env = process.env) {
   return {
     host: env.DEBCHROME_HOST || "127.0.0.1",
     port: Number(env.DEBCHROME_PORT || "19222"),
-    groupTitle: env.DEBCHROME_GROUP_TITLE || "DEBChrome",
+    groupTitle: env.DEBCHROME_GROUP_TITLE || "Copycat",
     groupColor: env.DEBCHROME_GROUP_COLOR || "purple",
     blockedDomains,
     cmdTimeoutMs: Number(env.DEBCHROME_CMD_TIMEOUT_MS || "25000"),

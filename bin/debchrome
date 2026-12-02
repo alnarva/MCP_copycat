@@ -82,6 +82,40 @@ case "${1:-status}" in
     node --input-type=module -e "import { ensureAuthToken } from '$ROOT_DIR/hub/src/token.mjs'; console.log(ensureAuthToken('$TOKEN_FILE'));"
     ;;
 
+  pair)
+    # Writes the token into the unpacked extension so it connects without pasting it.
+    TOKEN="$("$0" token)"
+    umask 077
+    printf '{"token":"%s","hubWsUrl":"ws://%s:%s/ext"}\n' "$TOKEN" "$HOST" "$PORT" >"$ROOT_DIR/extension/pairing.json"
+    echo "✓ Token emparejado en $ROOT_DIR/extension/pairing.json"
+    ;;
+
+  autoload-extension)
+    # Adds the extension to --load-extension in the launch flags of Chromium-based
+    # browsers (Brave, Chromium, Omarchy). Google Chrome >= 137 ignores this flag.
+    "$0" pair
+    EXT="$ROOT_DIR/extension"
+    FOUND=0
+    for f in "$HOME/.config/brave-origin-flags.conf" "$HOME/.config/brave-flags.conf" \
+             "$HOME/.config/chromium-flags.conf" "$HOME/.config/chrome-flags.conf"; do
+      [ -f "$f" ] || continue
+      FOUND=1
+      if grep -q -- "$EXT" "$f"; then
+        echo "• $f ya carga la extensión."
+        continue
+      fi
+      cp "$f" "$f.debchrome.bak"
+      if grep -q -- '^--load-extension=' "$f"; then
+        sed -i "s|^--load-extension=\(.*\)$|--load-extension=\1,$EXT|" "$f"
+      else
+        echo "--load-extension=$EXT" >>"$f"
+      fi
+      echo "✓ $f actualizado (respaldo: $f.debchrome.bak)"
+    done
+    [ "$FOUND" = 1 ] || echo "No se encontró ningún *-flags.conf. Carga la extensión manualmente desde chrome://extensions."
+    echo "Reinicia el navegador (cierra todas sus ventanas) para que cargue la extensión."
+    ;;
+
   sync-agents)
     shift
     node "$ROOT_DIR/scripts/sync-agents.mjs" "$@"
@@ -106,7 +140,7 @@ case "${1:-status}" in
     ;;
 
   *)
-    echo "Uso: debchrome {mcp|start|stop|status|agents|token|sync-agents [--target archivo.json]|install-service}"
+    echo "Uso: debchrome {mcp|start|stop|status|agents|token|sync-agents [--target archivo.json]|install-service|pair|autoload-extension}"
     exit 1
     ;;
 esac

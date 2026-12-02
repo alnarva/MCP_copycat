@@ -19,25 +19,61 @@ const attachedTabs = new Set();
 const consoleBuffers = new Map();
 const networkBuffers = new Map();
 
-async function ensureOffscreenKeepalive() {
-  const existing = await chrome.runtime.getContexts({
-    contextTypes: ["OFFSCREEN_DOCUMENT"],
-  });
-  if (existing.length === 0) {
-    await chrome.offscreen.createDocument({
-      url: "offscreen.html",
-      reasons: ["BLOBS"],
-      justification: "Keep local universal MCP WebSocket bridge alive for background AI agents",
+// Single-flight: onInstalled/onStartup and the top-level boot can run concurrently,
+// and Chrome allows only one offscreen document per extension.
+let offscreenPromise = null;
+function ensureOffscreenKeepalive() {
+  offscreenPromise ??= (async () => {
+    const existing = await chrome.runtime.getContexts({
+      contextTypes: ["OFFSCREEN_DOCUMENT"],
     });
+    if (existing.length === 0) {
+      await chrome.offscreen.createDocument({
+        url: "offscreen.html",
+        reasons: ["BLOBS"],
+        justification: "Keep local universal MCP WebSocket bridge alive for background AI agents",
+      });
+    }
+  })()
+    .catch((err) => {
+      if (!String(err?.message).includes("single offscreen")) {
+        console.warn("[Copycat] offscreen keepalive:", err);
+      }
+    })
+    .finally(() => {
+      offscreenPromise = null;
+    });
+  return offscreenPromise;
+}
+
+// Zero-touch pairing: `debchrome pair` writes extension/pairing.json (git-ignored,
+// not web-accessible). If the popup has never stored a token, adopt that one.
+async function loadBundledPairing() {
+  try {
+    const res = await fetch(chrome.runtime.getURL("pairing.json"), { cache: "no-store" });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return typeof data?.token === "string" && data.token ? data : null;
+  } catch {
+    return null;
   }
 }
 
 async function getSettings() {
-  return chrome.storage.local.get({
+  const settings = await chrome.storage.local.get({
     hubWsUrl: DEFAULT_HUB_WS,
     token: "",
     paused: false,
   });
+  if (!settings.token) {
+    const pairing = await loadBundledPairing();
+    if (pairing) {
+      settings.token = pairing.token;
+      if (pairing.hubWsUrl) settings.hubWsUrl = pairing.hubWsUrl;
+      await chrome.storage.local.set({ token: settings.token, hubWsUrl: settings.hubWsUrl });
+    }
+  }
+  return settings;
 }
 
 async function setBadge(state) {
@@ -51,7 +87,19 @@ async function setBadge(state) {
   await chrome.action.setBadgeBackgroundColor({ color: item.color });
 }
 
-async function connectHub() {
+// Single-flight: concurrent callers (boot, alarm, popup) share one attempt so we
+// never open two WebSockets to the hub.
+let connectPromise = null;
+function connectHub() {
+  connectPromise ??= connectHubOnce()
+    .catch((err) => console.warn("[Copycat] connect:", err))
+    .finally(() => {
+      connectPromise = null;
+    });
+  return connectPromise;
+}
+
+async function connectHubOnce() {
   const { hubWsUrl, token, paused } = await getSettings();
   if (paused) {
     if (socket) socket.close();
@@ -288,7 +336,7 @@ async function sendNamedKey(tabId, keyName) {
 async function dispatchRpc(method, params) {
   switch (method) {
     case "tabs.list": {
-      const allGroups = await chrome.tabGroups.query({ title: params.groupTitle || "DEBChrome" });
+      const allGroups = await chrome.tabGroups.query({ title: params.groupTitle || "Copycat" });
       const agentGroupIds = new Set(allGroups.map((g) => g.id));
       const tabs = await chrome.tabs.query({});
       return tabs
@@ -309,14 +357,14 @@ async function dispatchRpc(method, params) {
       });
       const existingGroupId = await findAgentGroupId(
         tab.windowId,
-        params.groupTitle || "DEBChrome"
+        params.groupTitle || "Copycat"
       );
       if (existingGroupId !== null) {
         await chrome.tabs.group({ groupId: existingGroupId, tabIds: [tab.id] });
       } else {
         const gid = await chrome.tabs.group({ tabIds: [tab.id] });
         await chrome.tabGroups.update(gid, {
-          title: params.groupTitle || "DEBChrome",
+          title: params.groupTitle || "Copycat",
           color: params.groupColor || "purple",
           collapsed: false,
         });
@@ -327,7 +375,7 @@ async function dispatchRpc(method, params) {
 
     case "tabs.close": {
       const tab = await chrome.tabs.get(params.tabId);
-      const groupId = await findAgentGroupId(tab.windowId, params.groupTitle || "DEBChrome");
+      const groupId = await findAgentGroupId(tab.windowId, params.groupTitle || "Copycat");
       if (!params.force && tab.groupId !== groupId) {
         throw new Error(
           `Tab ${params.tabId} is a personal tab outside group "${params.groupTitle}". Pass force=true to close it.`
@@ -505,16 +553,19 @@ async function dispatchRpc(method, params) {
   }
 }
 
-chrome.runtime.onInstalled.addListener(async () => {
-  chrome.alarms.create("debchrome-reconnect", { periodInMinutes: 0.4 });
+async function boot() {
+  // 0.5 min is Chrome's minimum alarm period; creating it again just replaces it.
+  await chrome.alarms.create("debchrome-reconnect", { periodInMinutes: 0.5 });
   await ensureOffscreenKeepalive();
   await connectHub();
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  boot();
 });
 
-chrome.runtime.onStartup.addListener(async () => {
-  chrome.alarms.create("debchrome-reconnect", { periodInMinutes: 0.4 });
-  await ensureOffscreenKeepalive();
-  await connectHub();
+chrome.runtime.onStartup.addListener(() => {
+  boot();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
@@ -542,4 +593,4 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 });
 
-ensureOffscreenKeepalive().then(connectHub);
+boot();

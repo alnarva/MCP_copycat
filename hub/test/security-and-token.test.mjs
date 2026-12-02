@@ -30,7 +30,7 @@ describe("URL & domain security policy", () => {
     const cfg = loadConfig({});
     assert.equal(cfg.host, "127.0.0.1");
     assert.equal(cfg.port, 19222);
-    assert.equal(cfg.groupTitle, "DEBChrome");
+    assert.equal(cfg.groupTitle, "Copycat");
   });
 });
 

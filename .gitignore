@@ -6,6 +6,7 @@ hub/dist/
 # Runtime secrets & state
 .env
 .debchrome-token
+extension/pairing.json
 *.pid
 logs/
 *.log

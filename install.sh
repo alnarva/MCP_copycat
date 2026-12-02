@@ -26,6 +26,7 @@ mkdir -p "$BIN_DIR"
 ln -sf "$REPO_DIR/bin/debchrome" "$BIN_DIR/debchrome"
 
 TOKEN="$("$REPO_DIR/bin/debchrome" token)"
+"$REPO_DIR/bin/debchrome" pair
 
 if [[ "${1:-}" == "--sync" ]]; then
   echo "==> Auto-registrando MCP en agentes locales detectados..."
