@@ -93,10 +93,34 @@ o usar cualquiera de las **3 entradas universales** en la configuración MCP de 
 
 ---
 
-## Herramientas MCP Expuestas (13 Tools)
+## Herramientas MCP (27)
 
-| Herramienta | Descripción |
-| :--- | :--- |
+Incluye todas las capacidades de la extensión Claude in Chrome, reimplementadas y optimizadas. La columna de la derecha indica la herramienta equivalente.
+
+| Herramienta | Qué hace | Equivale a |
+| :--- | :--- | :--- |
+| `tabs_list` · `tab_open` · `tab_close` | Pestañas en segundo plano dentro del grupo Copycat; protege tus pestañas personales | `tabs_context_mcp` · `tabs_create_mcp` · `tabs_close_mcp` |
+| `browsers_list` · `browser_select` | Varios navegadores a la vez (Chrome, Brave…) | `list_connected_browsers` · `select_browser` |
+| `page_navigate` | URL, `back`, `forward` o `reload` | `navigate` |
+| `page_snapshot` | Árbol de accesibilidad ligero: sin cabecera ni barras laterales, `withinRef` (un post), `query`, `maxElements` | `read_page` |
+| `page_find` | Búsqueda por palabras (español o inglés), con ranking, contexto del post y aviso de "fuera de pantalla"; no usa LLM | `find` |
+| `page_text` | Texto limpio del contenido principal o de un post (`withinRef`), sin contadores ni líneas repetidas | `get_page_text` |
+| `page_click` | Clic nativo por `ref` o coordenadas, botón derecho y central, doble o triple clic, modificadores; si una barra fija tapa el elemento, hace clic por el DOM | `computer` (click) |
+| `page_hover` · `page_drag` | Pasar el ratón por encima y arrastrar | `computer` (hover, drag) |
+| `page_type` · `page_press_key` | Texto nativo; atajos (`ctrl+a`, `shift+Tab`) y secuencias de teclas | `computer` (type, key) |
+| `page_scroll` | Desplazamiento en cuatro direcciones, hasta un `ref` o dentro de un área; informa la posición y si llegó al final | `computer` (scroll) |
+| `page_screenshot` | Captura de la página, de un elemento o de una región; JPEG con ancho máximo para ahorrar tokens; `saveTo` la guarda en un archivo | `computer` (screenshot, zoom) |
+| `page_set_value` | Rellena select, checkbox, radio, switch, input y contenteditable | `form_input` |
+| `page_evaluate` | Ejecuta JavaScript en la página (permite `await`; `el` cuando se pasa `ref`) | `javascript_tool` |
+| `page_upload` | Adjunta archivos locales, incluidas capturas guardadas con `saveTo` | `file_upload` · `upload_image` |
+| `page_viewport` | Simula el tamaño de pantalla solo en esa pestaña, sin redimensionar tu ventana | `resize_window` |
+| `page_record` | Graba GIF animados de lo que hace el agente (codificador propio, sin dependencias) | `gif_creator` |
+| `page_wait_for` | Espera a que aparezca un texto | `computer` (wait) |
+| `console_logs` · `network_requests` | Consola, excepciones y red (método, estado, fallos), con filtros | `read_console_messages` · `read_network_requests` |
+| `batch` | Ejecuta varias acciones en una sola llamada; `onlyLast` devuelve solo el último resultado | `browser_batch` |
+| `skills_list` · `skill_read` | Skills de estilo y publicación servidas por el propio MCP | — |
+
+--- | :--- |
 | `tabs_list` | Lista las pestañas abiertas (`tabId`, título, URL y si pertenecen al grupo `DEBChrome`). |
 | `tab_open` | Abre una pestaña en segundo plano (`active: false`) dentro del grupo `DEBChrome` y la asigna a la sesión del agente. |
 | `tab_close` | Cierra una pestaña del grupo (protege tus pestañas personales salvo `force: true`). |

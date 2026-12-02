@@ -1,4 +1,5 @@
-import { buildSnapshot } from "./snapshot-core.js";
+import { buildSnapshot, findElements } from "./snapshot-core.js";
+import { parseKeySequence } from "./input-core.js";
 
 const DEFAULT_HUB_WS = "ws://127.0.0.1:19222/ext";
 const MAX_LOG_ENTRIES = 200;
@@ -6,6 +7,7 @@ let socket = null;
 const attachedTabs = new Set();
 const consoleBuffers = new Map();
 const networkBuffers = new Map();
+const requestMethods = new Map(); // tabId -> Map(requestId -> HTTP method)
 
 // Single-flight: onInstalled/onStartup and the top-level boot can run concurrently,
 // and Chrome allows only one offscreen document per extension.
@@ -188,8 +190,128 @@ async function ensureDebugger(tabId, blockedDomains = []) {
     await chrome.debugger.sendCommand({ tabId }, "Runtime.enable");
     await chrome.debugger.sendCommand({ tabId }, "Log.enable");
     await chrome.debugger.sendCommand({ tabId }, "Network.enable");
+    await chrome.debugger
+      .sendCommand({ tabId }, "Page.addScriptToEvaluateOnNewDocument", { source: HIDDEN_TAB_FRAMES_JS })
+      .catch(() => {});
+    await chrome.debugger
+      .sendCommand({ tabId }, "Runtime.evaluate", { expression: HIDDEN_TAB_FRAMES_JS })
+      .catch(() => {});
   }
 }
+
+// Background tabs are hidden: Chrome stops painting them and never runs
+// requestAnimationFrame callbacks, so apps that build UI on the next frame
+// (LinkedIn's comment editor) freeze. While the tab is hidden, run those
+// callbacks on a timer instead; when the user looks at the tab, the real
+// requestAnimationFrame takes over again.
+const HIDDEN_TAB_FRAMES_JS = `(() => {
+  if (window.__copycatFrames) return;
+  window.__copycatFrames = true;
+  const raf = window.requestAnimationFrame.bind(window);
+  const caf = window.cancelAnimationFrame.bind(window);
+  const live = new Map();
+  let seq = 1e9;
+  window.requestAnimationFrame = (cb) => {
+    const id = ++seq;
+    if (document.visibilityState === "hidden") {
+      live.set(id, ["t", setTimeout(() => { live.delete(id); cb(performance.now()); }, 16)]);
+    } else {
+      live.set(id, ["r", raf((ts) => { live.delete(id); cb(ts); })]);
+    }
+    return id;
+  };
+  window.cancelAnimationFrame = (id) => {
+    const e = live.get(id);
+    if (!e) return caf(id);
+    live.delete(id);
+    e[0] === "t" ? clearTimeout(e[1]) : caf(e[1]);
+  };
+
+  // IntersectionObserver never reports in a hidden tab, so lazy UI ("show the
+  // comment box when it scrolls into view") never appears. Keep the native
+  // observer and, while hidden, compute intersections from layout on a timer.
+  const NativeIO = window.IntersectionObserver;
+  if (!NativeIO) return;
+  const observers = new Set();
+  const px = (v, size) => (String(v).endsWith("%") ? (parseFloat(v) / 100) * size : parseFloat(v) || 0);
+  const margins = (m, w, h) => {
+    const p = String(m || "0px").trim().split(/\s+/);
+    const [t, r = t, b = t, l = r] = p;
+    return [px(t, h), px(r, w), px(b, h), px(l, w)];
+  };
+  function poll() {
+    if (document.visibilityState !== "hidden") return;
+    for (const o of observers) o._poll();
+  }
+  setInterval(poll, 250);
+  class CopycatIO {
+    constructor(cb, opts = {}) {
+      this._cb = cb;
+      this._opts = opts;
+      this._targets = new Set();
+      this._state = new Map();
+      this._native = new NativeIO((entries) => {
+        for (const en of entries) this._state.set(en.target, en.isIntersecting);
+        cb(entries, this);
+      }, opts);
+      this.root = this._native.root;
+      this.rootMargin = this._native.rootMargin;
+      this.thresholds = this._native.thresholds;
+    }
+    observe(t) {
+      this._targets.add(t);
+      observers.add(this);
+      this._native.observe(t);
+      if (document.visibilityState === "hidden") setTimeout(() => this._poll(), 0);
+    }
+    unobserve(t) {
+      this._targets.delete(t);
+      this._state.delete(t);
+      this._native.unobserve(t);
+    }
+    disconnect() {
+      this._targets.clear();
+      this._state.clear();
+      observers.delete(this);
+      this._native.disconnect();
+    }
+    takeRecords() {
+      return this._native.takeRecords();
+    }
+    _poll() {
+      if (!this._targets.size) return;
+      const vw = innerWidth, vh = innerHeight;
+      const root = this._opts.root && this._opts.root.getBoundingClientRect ? this._opts.root.getBoundingClientRect() : { top: 0, left: 0, right: vw, bottom: vh, width: vw, height: vh };
+      const [mt, mr, mb, ml] = margins(this._opts.rootMargin, root.width, root.height);
+      const R = { top: root.top - mt, left: root.left - ml, right: root.right + mr, bottom: root.bottom + mb };
+      const thresholds = [].concat(this._opts.threshold ?? 0);
+      const entries = [];
+      for (const t of this._targets) {
+        if (!t.isConnected) continue;
+        const b = t.getBoundingClientRect();
+        const w = Math.max(0, Math.min(b.right, R.right) - Math.max(b.left, R.left));
+        const h = Math.max(0, Math.min(b.bottom, R.bottom) - Math.max(b.top, R.top));
+        const area = b.width * b.height;
+        const touching = b.right >= R.left && b.left <= R.right && b.bottom >= R.top && b.top <= R.bottom && (b.width || b.height || t.getClientRects().length);
+        const ratio = area > 0 ? (w * h) / area : touching ? 1 : 0;
+        const isIntersecting = Boolean(touching) && thresholds.some((th) => ratio >= th || (th === 0 && touching));
+        if (this._state.get(t) === isIntersecting) continue;
+        this._state.set(t, isIntersecting);
+        entries.push({
+          target: t,
+          isIntersecting,
+          intersectionRatio: isIntersecting ? ratio : 0,
+          boundingClientRect: b,
+          intersectionRect: new DOMRect(Math.max(b.left, R.left), Math.max(b.top, R.top), w, h),
+          rootBounds: new DOMRect(R.left, R.top, R.right - R.left, R.bottom - R.top),
+          time: performance.now(),
+        });
+      }
+      if (entries.length) this._cb(entries, this);
+    }
+  }
+  window.IntersectionObserver = CopycatIO;
+})()`;
 
 async function detachAllDebuggers() {
   for (const tabId of Array.from(attachedTabs)) {
@@ -219,9 +341,28 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     list.push({ level: params.entry.level, text: params.entry.text, ts: Date.now() });
     if (list.length > MAX_LOG_ENTRIES) list.shift();
     consoleBuffers.set(tabId, list);
+  } else if (method === "Runtime.exceptionThrown" && params.exceptionDetails) {
+    const d = params.exceptionDetails;
+    const list = consoleBuffers.get(tabId) || [];
+    list.push({ level: "exception", text: d.exception?.description || d.text || "Uncaught exception", ts: Date.now() });
+    if (list.length > MAX_LOG_ENTRIES) list.shift();
+    consoleBuffers.set(tabId, list);
+  } else if (method === "Network.requestWillBeSent" && params.request) {
+    const m = requestMethods.get(tabId) || new Map();
+    m.set(params.requestId, { method: params.request.method, url: params.request.url });
+    if (m.size > MAX_LOG_ENTRIES * 2) m.delete(m.keys().next().value);
+    requestMethods.set(tabId, m);
+  } else if (method === "Network.loadingFailed") {
+    const list = networkBuffers.get(tabId) || [];
+    const req = requestMethods.get(tabId)?.get(params.requestId);
+    list.push({ requestId: params.requestId, url: req?.url || "", status: 0, failed: params.errorText, type: params.type, ts: Date.now(),
+      method: req?.method });
+    if (list.length > MAX_LOG_ENTRIES) list.shift();
+    networkBuffers.set(tabId, list);
   } else if (method === "Network.responseReceived" && params.response) {
     const list = networkBuffers.get(tabId) || [];
     list.push({
+      method: requestMethods.get(tabId)?.get(params.requestId)?.method,
       requestId: params.requestId,
       url: params.response.url,
       status: params.response.status,
@@ -324,6 +465,8 @@ async function leanSnapshot(tabId, params) {
     includeLandmarks: Boolean(params.includeLandmarks),
     withinBackendId: params.withinBackendId,
     aroundFocus: Boolean(params.aroundFocus),
+    centerOnAnchor: Boolean(params.centerOnAnchor),
+    ignoreFocusBackendId: params.ignoreFocusBackendId,
     scopeMinElements: params.scopeMinElements,
     query: params.query,
     maxElements: params.maxElements,
@@ -332,12 +475,33 @@ async function leanSnapshot(tabId, params) {
 
 // After a click or typing, return the small area around the focused element (or
 // the acted-on element) so the agent can verify without a full page snapshot.
-async function actionContext(params, fallbackBackendId) {
+async function focusedBackendId(tabId) {
+  try {
+    const { result } = await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+      expression: "(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return e === document.body ? null : e; })()",
+    });
+    if (!result?.objectId) return undefined;
+    const { node } = await chrome.debugger.sendCommand({ tabId }, "DOM.describeNode", { objectId: result.objectId });
+    return node?.backendNodeId;
+  } catch {
+    return undefined;
+  }
+}
+
+async function actionContext(params, fallbackBackendId, focusBefore) {
   if (params.returnContext === false) return undefined;
-  const base = { scopeMinElements: params.contextMinElements ?? 15, maxElements: 40 };
-  // Editors often take focus a moment after the click: poll briefly for it.
-  for (let i = 0; i < 4; i++) {
-    await new Promise((r) => setTimeout(r, 500));
+  // focusBefore: what had focus before a click; an editor still focused from an
+  // earlier post is not what this click opened.
+  const base = {
+    scopeMinElements: params.contextMinElements ?? 15,
+    maxElements: 40,
+    centerOnAnchor: true,
+    ignoreFocusBackendId: focusBefore,
+  };
+  // Editors often take focus a moment after the click: poll briefly for it,
+  // starting fast so the common case answers in ~150 ms instead of 500.
+  for (const wait of [150, 250, 400, 600, 700, 700, 700]) {
+    await new Promise((r) => setTimeout(r, wait));
     const ctx = await leanSnapshot(params.tabId, { ...base, aroundFocus: true });
     if (ctx.scope !== "not-found") return ctx;
   }
@@ -348,59 +512,93 @@ async function actionContext(params, fallbackBackendId) {
   });
 }
 
-async function clickCenter(tabId, x, y, doubleClick = false) {
-  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
-    type: "mouseMoved",
-    x,
-    y,
-  });
-  const count = doubleClick ? 2 : 1;
-  for (let i = 1; i <= count; i++) {
-    await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
-      type: "mousePressed",
-      x,
-      y,
-      button: "left",
-      clickCount: i,
-    });
-    await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", {
-      type: "mouseReleased",
-      x,
-      y,
-      button: "left",
-      clickCount: i,
-    });
+const BUTTON_MASK = { left: 1, right: 2, middle: 4 };
+
+async function mouse(tabId, type, x, y, extra = {}) {
+  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", { type, x, y, ...extra });
+}
+
+async function clickAt(tabId, x, y, { button = "left", clickCount = 1, modifiers = 0 } = {}) {
+  await mouse(tabId, "mouseMoved", x, y, { modifiers });
+  for (let i = 1; i <= clickCount; i++) {
+    const ev = { button, buttons: BUTTON_MASK[button] || 1, clickCount: i, modifiers };
+    await mouse(tabId, "mousePressed", x, y, ev);
+    await mouse(tabId, "mouseReleased", x, y, ev);
   }
 }
 
-const KEY_DEFS = {
-  Enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 },
-  Escape: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 },
-  Tab: { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 },
-  Backspace: { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 },
-  ArrowDown: { key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 },
-  ArrowUp: { key: "ArrowUp", code: "ArrowUp", windowsVirtualKeyCode: 38 },
-  PageDown: { key: "PageDown", code: "PageDown", windowsVirtualKeyCode: 34 },
-  PageUp: { key: "PageUp", code: "PageUp", windowsVirtualKeyCode: 33 },
-};
+async function clickCenter(tabId, x, y, doubleClick = false) {
+  await clickAt(tabId, x, y, { clickCount: doubleClick ? 2 : 1 });
+}
+
+async function pressKeys(tabId, sequence, repeat = 1) {
+  const combos = parseKeySequence(sequence);
+  for (let r = 0; r < Math.max(1, repeat); r++) {
+    for (const k of combos) {
+      const { modifiers, text, ...def } = k;
+      await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+        type: text ? "keyDown" : "rawKeyDown",
+        modifiers,
+        ...(text ? { text, unmodifiedText: text } : {}),
+        ...def,
+      });
+      await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", { type: "keyUp", modifiers, ...def });
+    }
+  }
+}
 
 async function sendNamedKey(tabId, keyName) {
-  const def = KEY_DEFS[keyName] || { key: keyName, code: keyName, windowsVirtualKeyCode: 0 };
-  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
-    type: "rawKeyDown",
-    ...def,
-  });
-  if (keyName === "Enter") {
-    await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
-      type: "char",
-      text: "\r",
-      ...def,
-    });
+  await pressKeys(tabId, keyName);
+}
+
+// Target point: an element ref (centered and hit-tested) or raw viewport coordinates.
+async function pointOf(tabId, params, prefix = "") {
+  const id = params[`${prefix}backendDOMNodeId`];
+  if (id) return { ...(await getElementCenter(tabId, id)), backendNodeId: id };
+  const x = params[`${prefix}x`];
+  const y = params[`${prefix}y`];
+  if (typeof x !== "number" || typeof y !== "number") throw new Error("Pass a ref or x and y coordinates.");
+  return { x, y };
+}
+
+async function viewportMetrics(tabId) {
+  const m = await chrome.debugger.sendCommand({ tabId }, "Page.getLayoutMetrics");
+  const v = m.cssLayoutViewport || m.layoutViewport;
+  return { pageX: v.pageX, pageY: v.pageY, width: v.clientWidth, height: v.clientHeight };
+}
+
+// In-page: the element that really scrolls the page (many apps, LinkedIn included,
+// scroll an inner container instead of the document).
+const MAIN_SCROLLER_JS = `function mainScroller(){
+  const doc = document.scrollingElement || document.documentElement;
+  if (doc.scrollHeight > doc.clientHeight + 2) return doc;
+  let best = doc, area = 0;
+  for (const el of document.querySelectorAll('body *')) {
+    if (el.scrollHeight <= el.clientHeight + 2 || el.clientHeight < 200) continue;
+    const oy = getComputedStyle(el).overflowY;
+    if (oy !== 'auto' && oy !== 'scroll') continue;
+    const a = el.clientWidth * el.clientHeight;
+    if (a > area) { area = a; best = el; }
   }
-  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
-    type: "keyUp",
-    ...def,
-  });
+  return best;
+}`;
+
+function cleanText(raw, maxChars) {
+  const lines = String(raw || "")
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, "")
+    .split("\n")
+    .map((l) => l.replace(/[ \t]+/g, " ").trim());
+  const out = [];
+  for (const l of lines) {
+    if (/^[\d.,\s]*$/.test(l) && l !== "") continue; // bare counters (likes, comments)
+    if (l === "" && (out.length === 0 || out[out.length - 1] === "")) continue;
+    if (l !== "" && out[out.length - 1] === l) continue; // repeated line
+    out.push(l);
+  }
+  const text = out.join("\n").trim();
+  return text.length > maxChars
+    ? { text: text.slice(0, maxChars), truncated: true, totalChars: text.length }
+    : { text, truncated: false, totalChars: text.length };
 }
 
 async function dispatchRpc(method, params) {
@@ -460,7 +658,11 @@ async function dispatchRpc(method, params) {
     }
 
     case "page.navigate": {
-      await chrome.tabs.update(params.tabId, { url: params.url });
+      if (params.url === "back") await chrome.tabs.goBack(params.tabId);
+      else if (params.url === "forward") await chrome.tabs.goForward(params.tabId);
+      else if (params.url === "reload") await chrome.tabs.reload(params.tabId);
+      else await chrome.tabs.update(params.tabId, { url: params.url });
+      await new Promise((r) => setTimeout(r, 300));
       const ready = await waitForTabComplete(params.tabId);
       return { tabId: ready.id, url: ready.url || params.url, title: ready.title || "" };
     }
@@ -474,44 +676,57 @@ async function dispatchRpc(method, params) {
 
     case "page.click": {
       await ensureDebugger(params.tabId);
+      const opts = {
+        button: params.button || "left",
+        clickCount: params.clickCount || (params.doubleClick ? 2 : 1),
+        modifiers: params.modifiers || 0,
+      };
+      if (!params.backendDOMNodeId) {
+        const { x, y } = await pointOf(params.tabId, params);
+        await clickAt(params.tabId, x, y, opts);
+        return { x, y, method: "mouse", context: await actionContext(params) };
+      }
+      const focusBefore = params.returnContext === false ? undefined : await focusedBackendId(params.tabId);
       const { x, y } = await getElementCenter(params.tabId, params.backendDOMNodeId);
       let method = "mouse";
       if (await hitsTarget(params.tabId, params.backendDOMNodeId, x, y)) {
-        await clickCenter(params.tabId, x, y, Boolean(params.doubleClick));
+        await clickAt(params.tabId, x, y, opts);
+      } else if (opts.button !== "left" || opts.clickCount > 1) {
+        throw new Error("The element is covered by another element (sticky bar or overlay); scroll or close it first.");
       } else {
         // Something covers the element (sticky bar, overlay): click it through the DOM.
         method = "dom";
         await callOnNode(params.tabId, params.backendDOMNodeId, "function(){this.click()}");
       }
-      return { x, y, method, context: await actionContext(params) };
+      return { x, y, method, context: await actionContext(params, params.backendDOMNodeId, focusBefore) };
     }
 
     case "page.type": {
       await ensureDebugger(params.tabId);
-      const { x, y } = await getElementCenter(params.tabId, params.backendDOMNodeId);
-      await clickCenter(params.tabId, x, y, false);
-      await chrome.debugger
-        .sendCommand({ tabId: params.tabId }, "DOM.focus", {
-          backendNodeId: params.backendDOMNodeId,
-        })
-        .catch(() => {});
+      if (params.backendDOMNodeId) {
+        const { x, y } = await getElementCenter(params.tabId, params.backendDOMNodeId);
+        if (await hitsTarget(params.tabId, params.backendDOMNodeId, x, y)) {
+          await clickCenter(params.tabId, x, y, false);
+        }
+        await chrome.debugger
+          .sendCommand({ tabId: params.tabId }, "DOM.focus", {
+            backendNodeId: params.backendDOMNodeId,
+          })
+          .catch(() => {});
+      } else {
+        // No ref: only type if something editable really has focus, never into the void.
+        const { result } = await chrome.debugger.sendCommand({ tabId: params.tabId }, "Runtime.evaluate", {
+          expression:
+            "(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return !!e && (e.isContentEditable || /^(INPUT|TEXTAREA)$/.test(e.tagName)); })()",
+          returnByValue: true,
+        });
+        if (result?.value !== true) {
+          throw new Error("Nothing editable has focus. Pass the ref of the text box (find it with page_find).");
+        }
+      }
 
       if (params.clear) {
-        await chrome.debugger.sendCommand({ tabId: params.tabId }, "Input.dispatchKeyEvent", {
-          type: "rawKeyDown",
-          key: "a",
-          code: "KeyA",
-          windowsVirtualKeyCode: 65,
-          modifiers: 2,
-        });
-        await chrome.debugger.sendCommand({ tabId: params.tabId }, "Input.dispatchKeyEvent", {
-          type: "keyUp",
-          key: "a",
-          code: "KeyA",
-          windowsVirtualKeyCode: 65,
-          modifiers: 2,
-        });
-        await sendNamedKey(params.tabId, "Backspace");
+        await pressKeys(params.tabId, "ctrl+a Backspace");
       }
 
       await chrome.debugger.sendCommand({ tabId: params.tabId }, "Input.insertText", {
@@ -526,24 +741,248 @@ async function dispatchRpc(method, params) {
 
     case "page.pressKey": {
       await ensureDebugger(params.tabId);
-      await sendNamedKey(params.tabId, params.key);
+      await pressKeys(params.tabId, params.key, params.repeat || 1);
       return { ok: true };
+    }
+
+    case "page.hover": {
+      await ensureDebugger(params.tabId);
+      const { x, y } = await pointOf(params.tabId, params);
+      await mouse(params.tabId, "mouseMoved", x, y);
+      await new Promise((r) => setTimeout(r, 400));
+      return { x, y, context: await actionContext({ ...params, returnContext: params.returnContext }, params.backendDOMNodeId) };
+    }
+
+    case "page.drag": {
+      await ensureDebugger(params.tabId);
+      const from = await pointOf(params.tabId, params, "from_");
+      const to = await pointOf(params.tabId, params, "to_");
+      await mouse(params.tabId, "mouseMoved", from.x, from.y);
+      await mouse(params.tabId, "mousePressed", from.x, from.y, { button: "left", buttons: 1, clickCount: 1 });
+      const steps = 12;
+      for (let i = 1; i <= steps; i++) {
+        const x = from.x + ((to.x - from.x) * i) / steps;
+        const y = from.y + ((to.y - from.y) * i) / steps;
+        await mouse(params.tabId, "mouseMoved", x, y, { button: "left", buttons: 1 });
+        await new Promise((r) => setTimeout(r, 16));
+      }
+      await mouse(params.tabId, "mouseReleased", to.x, to.y, { button: "left", buttons: 1, clickCount: 1 });
+      return { from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y } };
+    }
+
+    case "page.text": {
+      await ensureDebugger(params.tabId, params.blockedDomains || []);
+      const tab = await chrome.tabs.get(params.tabId);
+      const maxChars = params.maxChars || 6000;
+      let raw;
+      let source;
+      if (params.withinBackendId) {
+        const { nodes } = await chrome.debugger.sendCommand({ tabId: params.tabId }, "Accessibility.getFullAXTree");
+        const scoped = buildSnapshot(nodes, {
+          includeLandmarks: true,
+          withinBackendId: params.withinBackendId,
+          scopeMinElements: params.scopeMinElements ?? 12,
+          maxElements: 1,
+        });
+        const rootId = scoped.scopeRootBackendId || params.withinBackendId;
+        const { result } = await callOnNode(params.tabId, rootId, "function(){return this.innerText||this.textContent||''}");
+        raw = result?.value;
+        source = "scope";
+      } else {
+        const { result } = await chrome.debugger.sendCommand({ tabId: params.tabId }, "Runtime.evaluate", {
+          expression: params.includeLandmarks
+            ? "document.body ? document.body.innerText : ''"
+            : "(() => { const m = document.querySelector('main,[role=main]'); return { t: (m || document.body).innerText, s: m ? 'main' : 'body' }; })()",
+          returnByValue: true,
+        });
+        raw = params.includeLandmarks ? result?.value : result?.value?.t;
+        source = params.includeLandmarks ? "body" : result?.value?.s;
+      }
+      return { url: tab.url || "", title: tab.title || "", source, ...cleanText(raw, maxChars) };
+    }
+
+    case "page.find": {
+      await ensureDebugger(params.tabId, params.blockedDomains || []);
+      const tab = await chrome.tabs.get(params.tabId);
+      const { nodes } = await chrome.debugger.sendCommand({ tabId: params.tabId }, "Accessibility.getFullAXTree");
+      const found = findElements(nodes, params.query, { limit: params.limit, includeLandmarks: params.includeLandmarks });
+      const vp = await viewportMetrics(params.tabId).catch(() => null);
+      await Promise.all(
+        found.nodes.map(async (n) => {
+          try {
+            const { model } = await chrome.debugger.sendCommand({ tabId: params.tabId }, "DOM.getBoxModel", {
+              backendNodeId: n.backendDOMNodeId,
+            });
+            const b = model.border;
+            const cy = (b[1] + b[5]) / 2;
+            const cx = (b[0] + b[4]) / 2;
+            if (vp && (cy < 0 || cy > vp.height || cx < 0 || cx > vp.width)) n.offscreen = true;
+          } catch {
+            n.hidden = true;
+          }
+        })
+      );
+      return { url: tab.url || "", title: tab.title || "", ...found };
+    }
+
+    case "page.setValue": {
+      await ensureDebugger(params.tabId);
+      const fn = `function(v){
+        const el = this;
+        const fire = () => { el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); };
+        const role = (el.getAttribute && el.getAttribute('role')) || '';
+        const truthy = v === true || v === 'true' || v === 'on' || v === 1 || v === '1' || v === 'checked';
+        if (el.tagName === 'SELECT') {
+          const opts = [...el.options];
+          const wanted = Array.isArray(v) ? v.map(String) : [String(v)];
+          const match = (o, w) => o.value === w || o.textContent.trim().toLowerCase() === w.toLowerCase();
+          const picked = opts.filter(o => wanted.some(w => match(o, w)));
+          if (!picked.length) throw new Error('Option not found: ' + wanted.join(', ') + '. Options: ' + opts.map(o => o.textContent.trim()).join(' | '));
+          opts.forEach(o => { o.selected = picked.includes(o); });
+          fire();
+          return { value: picked.map(o => o.textContent.trim()).join(', ') };
+        }
+        if (el.type === 'checkbox' || el.type === 'radio') {
+          if (el.checked !== truthy) el.click();
+          return { checked: el.checked };
+        }
+        if (['checkbox','switch','radio','menuitemcheckbox'].includes(role)) {
+          if ((el.getAttribute('aria-checked') === 'true') !== truthy) el.click();
+          return { checked: el.getAttribute('aria-checked') === 'true' };
+        }
+        if (el.isContentEditable) {
+          el.focus(); el.textContent = String(v); fire();
+          return { value: el.textContent };
+        }
+        if ('value' in el) {
+          const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+          el.focus();
+          setter ? setter.call(el, String(v)) : (el.value = String(v));
+          fire();
+          return { value: el.value };
+        }
+        throw new Error('Element does not hold a value (' + el.tagName + '). Use page_click or page_type.');
+      }`;
+      const { object } = await chrome.debugger.sendCommand({ tabId: params.tabId }, "DOM.resolveNode", {
+        backendNodeId: params.backendDOMNodeId,
+      });
+      const res = await chrome.debugger.sendCommand({ tabId: params.tabId }, "Runtime.callFunctionOn", {
+        objectId: object.objectId,
+        functionDeclaration: fn,
+        arguments: [{ value: params.value }],
+        returnByValue: true,
+        userGesture: true,
+      });
+      if (res.exceptionDetails) {
+        throw new Error(res.exceptionDetails.exception?.description?.split("\n")[0] || res.exceptionDetails.text);
+      }
+      return res.result?.value;
+    }
+
+    case "page.evaluate": {
+      await ensureDebugger(params.tabId, params.blockedDomains || []);
+      let res;
+      if (params.backendDOMNodeId) {
+        const { object } = await chrome.debugger.sendCommand({ tabId: params.tabId }, "DOM.resolveNode", {
+          backendNodeId: params.backendDOMNodeId,
+        });
+        res = await chrome.debugger.sendCommand({ tabId: params.tabId }, "Runtime.callFunctionOn", {
+          objectId: object.objectId,
+          functionDeclaration: `async function(){ const el = this; return (${params.code}\n); }`,
+          returnByValue: true,
+          awaitPromise: true,
+          userGesture: true,
+        });
+      } else {
+        res = await chrome.debugger.sendCommand({ tabId: params.tabId }, "Runtime.evaluate", {
+          expression: params.code,
+          returnByValue: true,
+          awaitPromise: true,
+          userGesture: true,
+          replMode: true, // allows top-level await and redeclaring let/const across calls
+        });
+      }
+      if (res.exceptionDetails) {
+        throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || "Script error");
+      }
+      const r = res.result || {};
+      return { type: r.type, value: r.value, description: r.value === undefined ? r.description : undefined };
+    }
+
+    case "page.upload": {
+      await ensureDebugger(params.tabId);
+      await chrome.debugger.sendCommand({ tabId: params.tabId }, "DOM.setFileInputFiles", {
+        files: params.files,
+        backendNodeId: params.backendDOMNodeId,
+      });
+      return { ok: true, files: params.files.length };
+    }
+
+    case "page.viewport": {
+      await ensureDebugger(params.tabId);
+      if (params.reset) {
+        await chrome.debugger.sendCommand({ tabId: params.tabId }, "Emulation.clearDeviceMetricsOverride");
+      } else {
+        await chrome.debugger.sendCommand({ tabId: params.tabId }, "Emulation.setDeviceMetricsOverride", {
+          width: params.width,
+          height: params.height,
+          deviceScaleFactor: params.deviceScaleFactor || 0,
+          mobile: Boolean(params.mobile),
+        });
+      }
+      return viewportMetrics(params.tabId);
     }
 
     case "page.scroll": {
       await ensureDebugger(params.tabId);
-      const deltaY =
-        params.direction === "up"
-          ? -Math.abs(params.amount || 600)
-          : Math.abs(params.amount || 600);
-      await chrome.debugger.sendCommand({ tabId: params.tabId }, "Input.dispatchMouseEvent", {
-        type: "mouseWheel",
-        x: 400,
-        y: 400,
-        deltaX: 0,
-        deltaY,
+      if (params.backendDOMNodeId && !params.direction) {
+        await getElementCenter(params.tabId, params.backendDOMNodeId); // scrolls it to the center
+      } else {
+        const amount = Math.abs(params.amount || 600);
+        const dir = params.direction || "down";
+        const deltaY = dir === "up" ? -amount : dir === "down" ? amount : 0;
+        const deltaX = dir === "left" ? -amount : dir === "right" ? amount : 0;
+        // Background (hidden) tabs never paint, and Chrome holds wheel events until
+        // the next frame: scroll with JavaScript there instead.
+        const { result: vis } = await chrome.debugger.sendCommand({ tabId: params.tabId }, "Runtime.evaluate", {
+          expression: "document.visibilityState",
+          returnByValue: true,
+        });
+        if (vis?.value === "hidden") {
+          const js = `function(dx, dy){
+            ${MAIN_SCROLLER_JS}
+            let el = this && this.nodeType === 1 ? this : null;
+            while (el && !(el.scrollHeight > el.clientHeight + 2 && /(auto|scroll)/.test(getComputedStyle(el).overflowY))) el = el.parentElement;
+            (el || mainScroller()).scrollBy(dx, dy);
+          }`;
+          if (params.backendDOMNodeId) {
+            const { object } = await chrome.debugger.sendCommand({ tabId: params.tabId }, "DOM.resolveNode", { backendNodeId: params.backendDOMNodeId });
+            await chrome.debugger.sendCommand({ tabId: params.tabId }, "Runtime.callFunctionOn", {
+              objectId: object.objectId, functionDeclaration: js, arguments: [{ value: deltaX }, { value: deltaY }],
+            });
+          } else {
+            await chrome.debugger.sendCommand({ tabId: params.tabId }, "Runtime.evaluate", {
+              expression: `(${js}).call(null, ${deltaX}, ${deltaY})`,
+            });
+          }
+        } else {
+          let at;
+          if (params.backendDOMNodeId || typeof params.x === "number") at = await pointOf(params.tabId, params);
+          else {
+            const vp = await viewportMetrics(params.tabId).catch(() => ({ width: 800, height: 800 }));
+            at = { x: Math.round(vp.width / 2), y: Math.round(vp.height / 2) };
+          }
+          await mouse(params.tabId, "mouseWheel", at.x, at.y, { deltaX, deltaY });
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      const { result } = await chrome.debugger.sendCommand({ tabId: params.tabId }, "Runtime.evaluate", {
+        expression: `(() => { ${MAIN_SCROLLER_JS}; const el = mainScroller(); return [Math.round(el.scrollLeft), Math.round(el.scrollTop), el.clientHeight, el.scrollHeight]; })()`,
+        returnByValue: true,
       });
-      return { ok: true };
+      const [sx, sy, h, total] = result?.value || [];
+      return { scrollX: sx, scrollY: sy, viewportHeight: h, pageHeight: total, atBottom: sy + h >= total - 4 };
     }
 
     case "page.waitFor": {
@@ -551,34 +990,69 @@ async function dispatchRpc(method, params) {
       const start = Date.now();
       const timeout = params.timeoutMs || 10000;
       if (!params.text) {
-        await new Promise((r) => setTimeout(r, Math.min(timeout, 5000)));
+        await new Promise((r) => setTimeout(r, Math.min(timeout, 10000)));
         return { matched: true, elapsedMs: Date.now() - start };
       }
-      while (Date.now() - start < timeout) {
-        const evalRes = await chrome.debugger.sendCommand(
-          { tabId: params.tabId },
-          "Runtime.evaluate",
-          {
-            expression: `document.body && document.body.innerText.includes(${JSON.stringify(params.text)})`,
-            returnByValue: true,
-          }
-        );
-        if (evalRes?.result?.value === true) {
-          return { matched: true, elapsedMs: Date.now() - start };
-        }
-        await new Promise((r) => setTimeout(r, 350));
-      }
-      return { matched: false, elapsedMs: Date.now() - start };
+      // Resolved inside the page on each DOM change: no polling round trips, no
+      // repeated innerText of the whole page.
+      const res = await chrome.debugger.sendCommand({ tabId: params.tabId }, "Runtime.evaluate", {
+        expression: `new Promise((resolve) => {
+          const needle = ${JSON.stringify(params.text)};
+          const has = () => (document.body?.innerText || "").includes(needle);
+          if (has()) return resolve(true);
+          let pending = false;
+          const obs = new MutationObserver(() => {
+            if (pending) return;
+            pending = true;
+            // setTimeout, not requestAnimationFrame: background tabs never paint frames.
+            setTimeout(() => { pending = false; if (has()) { obs.disconnect(); clearTimeout(t); resolve(true); } }, 100);
+          });
+          obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+          const t = setTimeout(() => { obs.disconnect(); resolve(has()); }, ${Number(timeout)});
+        })`,
+        awaitPromise: true,
+        returnByValue: true,
+      });
+      return { matched: res?.result?.value === true, elapsedMs: Date.now() - start };
     }
 
     case "page.screenshot": {
       await ensureDebugger(params.tabId);
-      const { data } = await chrome.debugger.sendCommand(
-        { tabId: params.tabId },
-        "Page.captureScreenshot",
-        { format: "png" }
-      );
-      return { dataBase64: data };
+      const vp = await viewportMetrics(params.tabId);
+      let clip = { x: vp.pageX, y: vp.pageY, width: vp.width, height: vp.height };
+      if (params.backendDOMNodeId) {
+        await getElementCenter(params.tabId, params.backendDOMNodeId);
+        const after = await viewportMetrics(params.tabId);
+        const { model } = await chrome.debugger.sendCommand({ tabId: params.tabId }, "DOM.getBoxModel", {
+          backendNodeId: params.backendDOMNodeId,
+        });
+        const b = model.border;
+        const pad = 8;
+        clip = {
+          x: Math.max(0, after.pageX + Math.min(b[0], b[6]) - pad),
+          y: Math.max(0, after.pageY + Math.min(b[1], b[3]) - pad),
+          width: Math.max(b[2], b[4]) - Math.min(b[0], b[6]) + pad * 2,
+          height: Math.max(b[5], b[7]) - Math.min(b[1], b[3]) + pad * 2,
+        };
+      } else if (params.region) {
+        const [x0, y0, x1, y1] = params.region;
+        clip = { x: vp.pageX + x0, y: vp.pageY + y0, width: x1 - x0, height: y1 - y0 };
+      }
+      const scale = Math.min(1, (params.maxWidth || 1280) / clip.width);
+      const format = params.format === "png" ? "png" : "jpeg";
+      const { data } = await chrome.debugger.sendCommand({ tabId: params.tabId }, "Page.captureScreenshot", {
+        format,
+        ...(format === "jpeg" ? { quality: params.quality || 70 } : {}),
+        clip: { ...clip, scale },
+        captureBeyondViewport: Boolean(params.backendDOMNodeId),
+      });
+      return {
+        dataBase64: data,
+        mimeType: `image/${format}`,
+        width: Math.round(clip.width * scale),
+        height: Math.round(clip.height * scale),
+        scale,
+      };
     }
 
     case "devtools.console": {
@@ -592,7 +1066,15 @@ async function dispatchRpc(method, params) {
     case "devtools.network": {
       await ensureDebugger(params.tabId);
       const reqs = networkBuffers.get(params.tabId) || [];
-      return params.onlyErrors ? reqs.filter((r) => r.status >= 400) : reqs;
+      const copy = [...reqs];
+      if (params.clear) networkBuffers.set(params.tabId, []);
+      return copy;
+    }
+
+    case "extension.reload": {
+      // Picks up a new version of the extension files; it reconnects on its own.
+      setTimeout(() => chrome.runtime.reload(), 200);
+      return { reloading: true, version: chrome.runtime.getManifest().version };
     }
 
     default:

@@ -34,7 +34,7 @@ Una vez hecho, vuelve a ejecutar `./bin/debchrome status` y confirma que `"exten
 
 Cuando operes el navegador mediante las herramientas MCP de `debchrome`:
 1. **Trabaja siempre en segundo plano:** Deja `active: false` al llamar a `tab_open` para no interrumpir la ventana activa del usuario.
-2. **Usa referencias del Árbol de Accesibilidad (`ref`), nunca selectores CSS:** Llama primero a `page_snapshot` (puedes usar `interactiveOnly: true` en páginas muy grandes) y pasa la referencia devuelta (`"e1"`, `"e2"`, etc.) a `page_click` o `page_type`.
+2. **Usa referencias del Árbol de Accesibilidad (`ref`), nunca selectores CSS:** localiza con `page_find` (barato, con contexto) o `page_snapshot` (`query`, `withinRef`); lee con `page_text`. Pasa la referencia devuelta (`"e1"`, `"e2"`, etc.) a `page_click`, `page_type` o `page_set_value`. Agrupa pasos seguidos con `batch`.
 3. **Si una página cambia tras un clic o envío:** Vuelve a ejecutar `page_snapshot` para refrescar el mapa de referencias `ref` antes del siguiente clic.
 4. **Antes de escribir o publicar** (comentarios, posts, mensajes): llama a `skills_list` y carga con `skill_read` las skills que apliquen (por ejemplo `publicar-linkedin` más la de voz de la cuenta: `estilo-alfredonarvaez` o `estilo-sistad`). Escribe solo cuando el usuario lo pida; comenta cada post mientras está en pantalla y nunca dos veces el mismo.
 

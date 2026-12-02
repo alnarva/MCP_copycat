@@ -169,7 +169,7 @@ describe("Universal Triple-Transport MCP Server (/mcp + /sse + stdio)", () => {
         params: { name: "tab_open", arguments: { url: "https://web.whatsapp.com/" } },
       }),
     }).then((r) => r.json());
-    assert.match(openHttp.result.content[0].text, /"tabId": 101/);
+    assert.match(openHttp.result.content[0].text, /Tab 101:/);
 
     child.stdin.write(
       JSON.stringify({
@@ -180,7 +180,7 @@ describe("Universal Triple-Transport MCP Server (/mcp + /sse + stdio)", () => {
       }) + "\n"
     );
     while (stdioReplies.length < 2) await new Promise((r) => setTimeout(r, 10));
-    assert.match(stdioReplies[1].result.content[0].text, /"tabId": 102/);
+    assert.match(stdioReplies[1].result.content[0].text, /Tab 102:/);
 
     // Check GET /agents tracks all 3 agents with their isolated assignedTabId
     const agentsData = await fetch(`http://127.0.0.1:${port}/agents`).then((r) => r.json());

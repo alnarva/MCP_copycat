@@ -47,7 +47,7 @@ async function handleJsonRpcMessage(msg, sessionState) {
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: "debchrome", version: "0.2.0" },
           instructions:
-            "Copycat drives the user's real browser. Work in background tabs (tab_open active:false) and use page_snapshot refs, never CSS selectors. Before drafting or publishing anything (comments, posts, messages), call skills_list and load the relevant skills with skill_read (e.g. publicar-linkedin plus the voice skill for the account). Only write (comment, post, send) when the user asked for it; comment each post while it is on screen and never comment the same post twice.",
+            "Copycat drives the user's real browser. Work in background tabs (tab_open active:false) and use refs, never CSS selectors. Save tokens: locate with page_find or page_snapshot query, read with page_text (withinRef for one post), chain steps with batch; avoid full snapshots and screenshots. Before drafting or publishing anything (comments, posts, messages), call skills_list and load the relevant skills with skill_read (e.g. publicar-linkedin plus the voice skill for the account). Only write (comment, post, send) when the user asked for it; comment each post while it is on screen and never comment the same post twice.",
         },
       };
     }

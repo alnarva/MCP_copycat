@@ -111,3 +111,77 @@ describe("snapshot-core: token-lean accessibility snapshots", () => {
     assert.equal(r.scope, "not-found");
   });
 });
+
+import { findElements } from "../../extension/snapshot-core.js";
+import { parseKeyCombo, parseKeySequence } from "../../extension/input-core.js";
+
+describe("snapshot-core: page_find ranking with context", () => {
+  it("ranks controls over text, understands role words and labels each match with its card", () => {
+    const r = findElements(nodes, "botón comentar");
+    assert.equal(r.nodes[0].role, "button");
+    assert.equal(r.nodes[0].name, "Comentar");
+    assert.equal(r.nodes[0].context, "Nay Belaunzarán perfil");
+    assert.ok(r.nodes.every((n) => n.name !== "Compartir"));
+  });
+
+  it("is accent and case insensitive and finds by role alone", () => {
+    assert.equal(findElements(nodes, "TELEFONOS").nodes[0].name, "Gemini en teléfonos de 2 GB de RAM");
+    const boxes = findElements(nodes, "editor");
+    assert.equal(boxes.nodes[0].role, "textbox");
+  });
+
+  it("returns the scope root so page_text can read only that card", () => {
+    const r = buildSnapshot(nodes, { withinBackendId: comentar.backendDOMNodeId, scopeMinElements: 4 });
+    assert.equal(r.scopeRootBackendId, post.backendDOMNodeId);
+  });
+});
+
+describe("input-core: key combos", () => {
+  it("parses shortcuts, named keys and sequences", () => {
+    assert.deepEqual(parseKeyCombo("ctrl+a"), { modifiers: 2, key: "a", code: "KeyA", windowsVirtualKeyCode: 65 });
+    assert.equal(parseKeyCombo("Shift+Tab").modifiers, 8);
+    assert.equal(parseKeyCombo("Enter").text, "\r");
+    assert.equal(parseKeyCombo("shift+a").key, "A");
+    assert.equal(parseKeyCombo("ctrl++").key, "+");
+    assert.deepEqual(parseKeySequence("ctrl+a Backspace").map((k) => k.key), ["a", "Backspace"]);
+    assert.throws(() => parseKeyCombo("hyper+x"), /Unknown modifier/);
+  });
+});
+
+describe("snapshot-core: no repeated labels", () => {
+  it("drops text that only repeats its link or button label", () => {
+    let id = 5000;
+    const mk = (role, name, parent) => {
+      const n = { nodeId: String(++id), parentId: parent?.nodeId, childIds: [], role: { value: role }, name: { value: name }, backendDOMNodeId: id };
+      if (parent) parent.childIds.push(n.nodeId);
+      return n;
+    };
+    const r = mk("RootWebArea", "x");
+    const link = mk("link", "Luis Alfredo Narváez Pinedo Tú Founder", r);
+    const g = mk("generic", "", link);
+    const t = mk("StaticText", "Luis Alfredo Narváez Pinedo Tú", g);
+    const other = mk("StaticText", "Texto propio del post", r);
+    const out = buildSnapshot([r, link, g, t, other], {}).nodes.map((n) => n.name);
+    assert.deepEqual(out, ["Luis Alfredo Narváez Pinedo Tú Founder", "Texto propio del post"]);
+  });
+});
+
+describe("snapshot-core: action context centered on the focused editor", () => {
+  it("keeps the focused textbox even when the post text exceeds the cap", () => {
+    let id = 9000;
+    const mk = (role, name, parent, props) => {
+      const n = { nodeId: String(++id), parentId: parent?.nodeId, childIds: [], role: { value: role }, name: { value: name }, backendDOMNodeId: id, properties: props || [] };
+      if (parent) parent.childIds.push(n.nodeId);
+      return n;
+    };
+    const root = mk("RootWebArea", "x");
+    const post = mk("article", "post", root);
+    const list = [root, post];
+    for (let i = 0; i < 60; i++) list.push(mk("StaticText", `línea ${i} del post`, post));
+    const box = mk("textbox", "Editor de comentarios", post, [{ name: "focused", value: { value: true } }]);
+    list.push(box);
+    const r = buildSnapshot(list, { aroundFocus: true, scopeMinElements: 15, maxElements: 40, centerOnAnchor: true });
+    assert.equal(r.nodes.length, 40);
+    assert.ok(r.nodes.some((n) => n.role === "textbox" && n.focused));
+  });
+});
