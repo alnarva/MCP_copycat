@@ -466,6 +466,7 @@ async function leanSnapshot(tabId, params) {
     withinBackendId: params.withinBackendId,
     aroundFocus: Boolean(params.aroundFocus),
     centerOnAnchor: Boolean(params.centerOnAnchor),
+    centerOnRole: params.centerOnRole,
     ignoreFocusBackendId: params.ignoreFocusBackendId,
     scopeMinElements: params.scopeMinElements,
     query: params.query,
@@ -488,7 +489,7 @@ async function focusedBackendId(tabId) {
   }
 }
 
-async function actionContext(params, fallbackBackendId, focusBefore) {
+async function actionContext(params, fallbackBackendId, focusBefore, lookForEditor = false) {
   if (params.returnContext === false) return undefined;
   // focusBefore: what had focus before a click; an editor still focused from an
   // earlier post is not what this click opened.
@@ -500,10 +501,22 @@ async function actionContext(params, fallbackBackendId, focusBefore) {
   };
   // Editors often take focus a moment after the click: poll briefly for it,
   // starting fast so the common case answers in ~150 ms instead of 500.
+  const card = fallbackBackendId || params.backendDOMNodeId;
   for (const wait of [150, 250, 400, 600, 700, 700, 700]) {
     await new Promise((r) => setTimeout(r, wait));
     const ctx = await leanSnapshot(params.tabId, { ...base, aroundFocus: true });
     if (ctx.scope !== "not-found") return ctx;
+    // A click that opened an editor without focusing it (LinkedIn sometimes does):
+    // show the area around that editor inside the same card.
+    if (lookForEditor && card) {
+      const near = await leanSnapshot(params.tabId, {
+        ...base,
+        withinBackendId: card,
+        scopeMinElements: 40,
+        centerOnRole: "textbox",
+      });
+      if (near.scope !== "role-not-found" && near.nodes.length) return near;
+    }
   }
   // Nothing specific focused: show the container (e.g. the post) of the acted-on element.
   return leanSnapshot(params.tabId, {
@@ -706,7 +719,7 @@ async function dispatchRpc(method, params) {
         method = "dom";
         await callOnNode(params.tabId, params.backendDOMNodeId, "function(){this.click()}");
       }
-      return { x, y, method, context: await actionContext(params, params.backendDOMNodeId, focusBefore) };
+      return { x, y, method, context: await actionContext(params, params.backendDOMNodeId, focusBefore, true) };
     }
 
     case "page.type": {

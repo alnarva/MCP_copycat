@@ -201,3 +201,26 @@ describe("snapshot-core: unnamed controls", () => {
     assert.equal(findElements(list, "campo número").nodes[0].role, "spinbutton");
   });
 });
+
+describe("snapshot-core: center on an unfocused editor", () => {
+  it("centers the card context on its textbox, or reports none", () => {
+    let id = 15000;
+    const mk = (role, name, parent) => {
+      const n = { nodeId: String(++id), parentId: parent?.nodeId, childIds: [], role: { value: role }, name: { value: name }, backendDOMNodeId: id };
+      if (parent) parent.childIds.push(n.nodeId);
+      return n;
+    };
+    const root = mk("RootWebArea", "x");
+    const card = mk("article", "post", root);
+    const list = [root, card];
+    const btn = mk("button", "Comentar", card);
+    list.push(btn);
+    for (let i = 0; i < 60; i++) list.push(mk("StaticText", `comentario ${i}`, card));
+    const opts = { withinBackendId: btn.backendDOMNodeId, scopeMinElements: 40, maxElements: 40, centerOnAnchor: true, centerOnRole: "textbox" };
+    assert.equal(buildSnapshot(list, opts).scope, "role-not-found");
+    list.push(mk("textbox", "Editor de comentarios", card));
+    const r = buildSnapshot(list, opts);
+    assert.equal(r.nodes.length, 40);
+    assert.equal(r.nodes.at(-1).role, "textbox");
+  });
+});

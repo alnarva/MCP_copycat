@@ -182,7 +182,12 @@ export function buildSnapshot(nodes, opts = {}) {
   // usually comes after the whole post text, so a plain cap would cut it off).
   if (anchor && opts.centerOnAnchor) {
     const all = buildSnapshot(nodes, { ...opts, centerOnAnchor: false, maxElements: 100000 });
-    let i = all.nodes.findIndex((n) => n.backendDOMNodeId === anchor.backendDOMNodeId);
+    // centerOnRole: center on the last element of that role in the scope (e.g. the
+    // comment editor a click just opened without giving it focus).
+    const byRole = opts.centerOnRole ? all.nodes.filter((n) => n.role === opts.centerOnRole) : [];
+    if (opts.centerOnRole && !byRole.length) return { nodes: [], truncated: false, scope: "role-not-found" };
+    const centerId = byRole.length ? byRole[byRole.length - 1].backendDOMNodeId : anchor.backendDOMNodeId;
+    let i = all.nodes.findIndex((n) => n.backendDOMNodeId === centerId);
     if (i < 0) i = all.nodes.length;
     const before = Math.floor(max * 0.6);
     const start = Math.max(0, Math.min(i - before, all.nodes.length - max));
