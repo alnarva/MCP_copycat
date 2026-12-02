@@ -59,6 +59,16 @@ async function loadBundledPairing() {
   }
 }
 
+// Lets the hub tell Chrome and Brave apart when both run the extension.
+function detectBrowser() {
+  if (navigator.brave) return "brave";
+  const brands = (navigator.userAgentData?.brands || []).map((b) => b.brand.toLowerCase());
+  if (brands.some((b) => b.includes("brave"))) return "brave";
+  if (brands.some((b) => b.includes("edge"))) return "edge";
+  if (brands.some((b) => b.includes("google chrome"))) return "chrome";
+  return "chromium";
+}
+
 async function getSettings() {
   const settings = await chrome.storage.local.get({
     hubWsUrl: DEFAULT_HUB_WS,
@@ -119,7 +129,9 @@ async function connectHubOnce() {
   }
 
   const sep = hubWsUrl.includes("?") ? "&" : "?";
-  const ws = new WebSocket(`${hubWsUrl}${sep}token=${encodeURIComponent(token)}`);
+  const ws = new WebSocket(
+    `${hubWsUrl}${sep}token=${encodeURIComponent(token)}&browser=${detectBrowser()}`
+  );
   socket = ws;
 
   ws.onopen = () => setBadge("connected");

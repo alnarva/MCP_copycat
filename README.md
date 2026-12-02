@@ -8,6 +8,17 @@
 
 `DEBChrome` combina una **extensión ligera de Google Chrome (Manifest V3)** con **su propio servidor MCP universal local** (cero dependencias externas de `npm`). Permite que múltiples agentes de IA operen **simultáneamente** tu navegador Chrome real en segundo plano —reutilizando tus sesiones ya iniciadas como WhatsApp Web, LinkedIn, Facebook, ClickUp o portales internos— sin mover tu ratón, sin robarte el foco y sin romperse cuando cambian las clases CSS del DOM.
 
+
+## Skills de escritura y publicación
+
+La carpeta [`skills/`](skills/) contiene las reglas de estilo y el procedimiento para publicar. El MCP las sirve con `skills_list` y `skill_read`, así que cualquier agente las carga antes de escribir:
+
+| Skill | Para qué |
+|---|---|
+| [`publicar-linkedin`](skills/publicar-linkedin/SKILL.md) | Cómo leer, comentar, publicar y enviar mensajes en LinkedIn con Copycat, comentando sobre la marcha y sin repetir posts |
+| [`estilo-alfredonarvaez`](skills/estilo-alfredonarvaez/SKILL.md) | Voz de la cuenta personal de LinkedIn |
+| [`estilo-sistad`](skills/estilo-sistad/SKILL.md) | Voz de la página de empresa sistad.pe |
+
 ---
 
 ## Características Principales

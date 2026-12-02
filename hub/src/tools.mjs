@@ -1,6 +1,24 @@
 import { assertAllowedUrl } from "./protocol.mjs";
+import { listSkills, readSkill } from "./skills.mjs";
 
 export const TOOL_DEFINITIONS = [
+  {
+    name: "skills_list",
+    description:
+      "List Copycat skills (writing style and publishing rules, e.g. LinkedIn voice). Call before writing or publishing anything on a site, then load the relevant ones with skill_read.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "skill_read",
+    description:
+      "Read the full instructions of one Copycat skill by name (from skills_list). Follow them when drafting or publishing.",
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string", description: "Skill name, e.g. publicar-linkedin" } },
+      required: ["name"],
+      additionalProperties: false,
+    },
+  },
   {
     name: "tabs_list",
     description:
@@ -199,6 +217,12 @@ export function createSessionToolExecutor(bridge, config, onTabAssigned) {
 
   return async function executeTool(name, args = {}) {
     switch (name) {
+      case "skills_list":
+        return { content: [{ type: "text", text: JSON.stringify(listSkills(), null, 2) }] };
+
+      case "skill_read":
+        return { content: [{ type: "text", text: readSkill(args.name) }] };
+
       case "tabs_list": {
         const tabs = await bridge.call("tabs.list", {
           onlyAgentGroup: Boolean(args.onlyAgentGroup),

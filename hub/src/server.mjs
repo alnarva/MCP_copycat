@@ -46,6 +46,8 @@ async function handleJsonRpcMessage(msg, sessionState) {
           protocolVersion,
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: "debchrome", version: "0.2.0" },
+          instructions:
+            "Copycat drives the user's real browser. Work in background tabs (tab_open active:false) and use page_snapshot refs, never CSS selectors. Before drafting or publishing anything (comments, posts, messages), call skills_list and load the relevant skills with skill_read (e.g. publicar-linkedin plus the voice skill for the account). Only write (comment, post, send) when the user asked for it; comment each post while it is on screen and never comment the same post twice.",
         },
       };
     }
@@ -142,6 +144,7 @@ export function createHubHttpServer(bridge, config) {
           JSON.stringify({
             ok: true,
             extensionConnected: bridge.isConnected(),
+            browsers: bridge.connectedBrowsers(),
             activeAgentSessions: sessions.size,
             endpoints: {
               streamableHttp: `http://${config.host}:${config.port}/mcp`,

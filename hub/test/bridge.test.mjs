@@ -84,3 +84,57 @@ describe("ExtensionBridge RFC 6455 WebSocket RPC & A11y ref isolation", () => {
     extWs.close();
   });
 });
+
+describe("Multi-browser routing (Chrome + Brave connected at once)", () => {
+  it("keeps both peers, prefers Chrome by default, and routes tab calls to the owning browser", async () => {
+    const server = http.createServer();
+    const bridge = new ExtensionBridge("secret-token-12345678901234567890", loadConfig({}));
+    bridge.attachUpgrade(server);
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    const { port } = server.address();
+
+    const connect = async (browser, tabIds) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}/ext?token=secret-token-12345678901234567890&browser=${browser}`
+      );
+      await new Promise((r) => ws.addEventListener("open", () => r(), { once: true }));
+      ws.addEventListener("message", (ev) => {
+        const req = JSON.parse(String(ev.data));
+        let result;
+        if (req.method === "tabs.list") result = tabIds.map((tabId) => ({ tabId }));
+        else if (req.method === "tabs.open") result = { tabId: tabIds[0], url: req.params.url };
+        else result = { browser, tabId: req.params.tabId };
+        ws.send(JSON.stringify({ id: req.id, ok: true, result }));
+      });
+      return ws;
+    };
+
+    try {
+      const chrome = await connect("chrome", [100, 101]);
+      const brave = await connect("brave", [900]); // connects last: must NOT kick Chrome
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(chrome.readyState, WebSocket.OPEN);
+      assert.equal(brave.readyState, WebSocket.OPEN);
+      assert.deepEqual(bridge.connectedBrowsers().sort(), ["brave", "chrome"]);
+
+      // Calls without a tab go to the preferred browser (Chrome).
+      const opened = await bridge.call("tabs.open", { url: "https://example.com" });
+      assert.equal(opened.tabId, 100);
+      assert.equal((await bridge.call("page.snapshot", { tabId: 100 })).browser, "chrome");
+
+      // A Brave tab learned via an explicit browser listing is routed to Brave.
+      await bridge.call("tabs.list", {}, { browser: "brave" });
+      assert.equal((await bridge.call("page.snapshot", { tabId: 900 })).browser, "brave");
+
+      // If Chrome leaves, Brave takes over the default route.
+      chrome.close();
+      await new Promise((r) => setTimeout(r, 50));
+      assert.equal((await bridge.call("page.snapshot", {})).browser, "brave");
+      brave.close();
+    } finally {
+      await bridge.close();
+      await new Promise((r) => server.close(() => r()));
+    }
+  });
+});

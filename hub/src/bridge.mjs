@@ -128,7 +128,10 @@ export class ExtensionBridge {
   constructor(authToken, config) {
     this.authToken = authToken;
     this.config = config;
-    this.activePeer = null;
+    // Several browsers (e.g. Chrome + Brave) may run the extension at once.
+    // Each keeps its own connection; calls without a tab go to the preferred one.
+    this.peers = new Map(); // peerId -> { peer, browser, connectedAt }
+    this.tabOwner = new Map(); // tabId -> peerId
     this.pending = new Map();
     this.tabRefs = new Map();
     this.pingTimer = null;
@@ -186,17 +189,16 @@ export class ExtensionBridge {
         );
 
         socket.setNoDelay(true);
-        this.#onPeerConnected(socket);
+        const browser = (url.searchParams.get("browser") || "chrome").toLowerCase().slice(0, 32);
+        this.#onPeerConnected(socket, browser);
       } catch {
         socket.destroy();
       }
     });
   }
 
-  #onPeerConnected(socket) {
-    if (this.activePeer?.open) {
-      this.activePeer.close();
-    }
+  #onPeerConnected(socket, browser) {
+    const peerId = crypto.randomUUID();
 
     const peer = new MinimalWsPeer(
       socket,
@@ -205,11 +207,12 @@ export class ExtensionBridge {
           const msg = JSON.parse(raw);
           if (!msg?.id) return;
           const entry = this.pending.get(msg.id);
-          if (!entry) return;
+          if (!entry || entry.peerId !== peerId) return;
           clearTimeout(entry.timer);
           this.pending.delete(msg.id);
 
           if (msg.ok) {
+            this.#learnTabOwners(peerId, msg.result);
             entry.resolve(msg.result);
           } else {
             entry.reject(
@@ -219,35 +222,91 @@ export class ExtensionBridge {
         } catch {}
       },
       () => {
-        if (this.activePeer === peer) {
-          this.activePeer = null;
+        this.peers.delete(peerId);
+        for (const [tabId, owner] of this.tabOwner) {
+          if (owner === peerId) this.tabOwner.delete(tabId);
         }
         for (const [id, entry] of this.pending.entries()) {
+          if (entry.peerId !== peerId) continue;
           clearTimeout(entry.timer);
-          entry.reject(new Error("Chrome extension disconnected while executing command."));
+          entry.reject(new Error(`${browser} extension disconnected while executing command.`));
           this.pending.delete(id);
         }
       }
     );
 
-    this.activePeer = peer;
-    if (this.pingTimer) clearInterval(this.pingTimer);
-    this.pingTimer = setInterval(() => peer.ping(), 20_000);
-    this.pingTimer.unref?.();
+    this.peers.set(peerId, { peer, browser, connectedAt: Date.now() });
+
+    if (!this.pingTimer) {
+      this.pingTimer = setInterval(() => {
+        for (const { peer: p } of this.peers.values()) if (p.open) p.ping();
+      }, 20_000);
+      this.pingTimer.unref?.();
+    }
+  }
+
+  #learnTabOwners(peerId, result) {
+    const remember = (t) => {
+      if (t && Number.isInteger(t.tabId)) this.tabOwner.set(t.tabId, peerId);
+    };
+    if (Array.isArray(result)) result.forEach(remember);
+    else remember(result);
+  }
+
+  #openPeers() {
+    return [...this.peers.entries()].filter(([, e]) => e.peer.open);
+  }
+
+  #pickPeer(params, opts) {
+    const open = this.#openPeers();
+    if (open.length === 0) return null;
+
+    if (opts.browser) {
+      const wanted = String(opts.browser).toLowerCase();
+      const match = open.filter(([, e]) => e.browser === wanted);
+      if (match.length === 0) {
+        throw new Error(
+          `Browser "${wanted}" is not connected. Connected: ${this.connectedBrowsers().join(", ")}.`
+        );
+      }
+      return match[match.length - 1];
+    }
+
+    if (params && Number.isInteger(params.tabId)) {
+      const owner = this.tabOwner.get(params.tabId);
+      const entry = owner && this.peers.get(owner);
+      if (entry?.peer.open) return [owner, entry];
+    }
+
+    const preferred = (this.config.preferredBrowser || "chrome").toLowerCase();
+    const pref = open.filter(([, e]) => e.browser === preferred);
+    if (pref.length) return pref[pref.length - 1];
+    return open[open.length - 1];
   }
 
   isConnected() {
-    return Boolean(this.activePeer && this.activePeer.open);
+    return this.#openPeers().length > 0;
   }
 
-  call(method, params = {}) {
-    if (!this.isConnected() || !this.activePeer) {
+  connectedBrowsers() {
+    return this.#openPeers().map(([, e]) => e.browser);
+  }
+
+  call(method, params = {}, opts = {}) {
+    let picked;
+    try {
+      picked = this.#pickPeer(params, opts);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    if (!picked) {
       return Promise.reject(
         new Error(
           "Copycat extension is not connected. Open Chrome, click the Copycat icon, and verify the pairing token."
         )
       );
     }
+    const [peerId, { peer }] = picked;
 
     const id = crypto.randomUUID();
     const payload = JSON.stringify({ id, method, params });
@@ -258,10 +317,10 @@ export class ExtensionBridge {
         reject(new Error(`Timeout (${this.config.cmdTimeoutMs}ms) waiting for "${method}".`));
       }, this.config.cmdTimeoutMs);
 
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, peerId });
 
       try {
-        this.activePeer.sendText(payload);
+        peer.sendText(payload);
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -302,6 +361,7 @@ export class ExtensionBridge {
 
   async close() {
     if (this.pingTimer) clearInterval(this.pingTimer);
-    if (this.activePeer) this.activePeer.close();
+    for (const { peer } of this.peers.values()) peer.close();
+    this.peers.clear();
   }
 }

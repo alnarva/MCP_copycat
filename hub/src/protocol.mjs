@@ -25,6 +25,7 @@ export function loadConfig(env = process.env) {
     groupColor: env.DEBCHROME_GROUP_COLOR || "purple",
     blockedDomains,
     cmdTimeoutMs: Number(env.DEBCHROME_CMD_TIMEOUT_MS || "25000"),
+    preferredBrowser: (env.DEBCHROME_PREFERRED_BROWSER || "chrome").toLowerCase(),
   };
 }
 
