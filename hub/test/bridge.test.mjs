@@ -138,3 +138,47 @@ describe("Multi-browser routing (Chrome + Brave connected at once)", () => {
     }
   });
 });
+
+describe("Ref maps for partial snapshots", () => {
+  it("full snapshots reset refs; partial ones append and reuse refs for the same node", () => {
+    const bridge = new ExtensionBridge("secret-token-12345678901234567890", loadConfig({}));
+    const full = bridge.storeSnapshotRefs(7, [
+      { role: "button", name: "Comentar", backendDOMNodeId: 10 },
+      { role: "link", name: "Autor", backendDOMNodeId: 11 },
+    ]);
+    assert.deepEqual(full.map((n) => n.ref), ["e1", "e2"]);
+
+    const partial = bridge.storeSnapshotRefs(
+      7,
+      [
+        { role: "link", name: "Autor", backendDOMNodeId: 11 },
+        { role: "textbox", name: "Editor", backendDOMNodeId: 12 },
+      ],
+      { append: true }
+    );
+    assert.deepEqual(partial.map((n) => n.ref), ["e2", "e3"]);
+    assert.equal(bridge.resolveRef(7, "e1").backendDOMNodeId, 10); // old refs still valid
+    assert.equal(bridge.resolveRef(7, "e3").backendDOMNodeId, 12);
+
+    const again = bridge.storeSnapshotRefs(7, [{ role: "button", name: "X", backendDOMNodeId: 99 }]);
+    assert.deepEqual(again.map((n) => n.ref), ["e1"]);
+    assert.throws(() => bridge.resolveRef(7, "e3"), /Unknown ref/);
+  });
+});
+
+describe("Ephemeral ref maps (no lingering page content)", () => {
+  it("keeps only a short label, expires idle maps and can be cleared per tab", () => {
+    const bridge = new ExtensionBridge("secret-token-12345678901234567890", loadConfig({}));
+    const long = "x".repeat(300);
+    bridge.storeSnapshotRefs(5, [{ role: "StaticText", name: long, backendDOMNodeId: 1 }]);
+    assert.ok(bridge.resolveRef(5, "e1").name.length <= 60);
+
+    bridge.clearRefs(5);
+    assert.throws(() => bridge.resolveRef(5, "e1"), /No snapshot cached/);
+
+    bridge.storeSnapshotRefs(6, [{ role: "button", name: "Ok", backendDOMNodeId: 2 }]);
+    bridge.refTtlMs = 0; // force expiry
+    assert.throws(() => bridge.resolveRef(6, "e1"), /No snapshot cached|expired/);
+    assert.equal(bridge.tabRefs.size, 0);
+  });
+});

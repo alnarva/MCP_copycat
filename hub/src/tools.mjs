@@ -77,12 +77,24 @@ export const TOOL_DEFINITIONS = [
   {
     name: "page_snapshot",
     description:
-      "Capture the live Accessibility Tree of the tab with stable refs (e1, e2...) resilient to DOM/CSS class changes (ideal for LinkedIn, WhatsApp Web, Facebook, web apps).",
+      "Capture the live Accessibility Tree with stable refs (e1, e2...). Token-lean by default: site header, sidebars, footer and non-modal overlays are omitted. Prefer narrow calls: withinRef (only the post/card containing that ref), query (only matching elements) and maxElements. Full snapshots reset refs; scoped/query ones keep earlier refs valid.",
     inputSchema: {
       type: "object",
       properties: {
         tabId: { type: "number" },
         interactiveOnly: { type: "boolean", default: false },
+        includeLandmarks: {
+          type: "boolean",
+          default: false,
+          description: "Also return header, sidebars, footer and chat overlays",
+        },
+        withinRef: {
+          type: "string",
+          description: "Only the smallest container (e.g. one feed post) around this ref",
+        },
+        scopeMinElements: { type: "number", default: 12 },
+        query: { type: "string", description: "Case-insensitive filter over role + name" },
+        maxElements: { type: "number", default: 450 },
       },
       additionalProperties: false,
     },
@@ -97,6 +109,11 @@ export const TOOL_DEFINITIONS = [
         ref: { type: "string", description: "Element reference from page_snapshot, e.g. 'e12'" },
         tabId: { type: "number" },
         doubleClick: { type: "boolean", default: false },
+        returnContext: {
+          type: "boolean",
+          default: true,
+          description: "Return the small area around the focused element afterwards (saves a snapshot)",
+        },
       },
       required: ["ref"],
       additionalProperties: false,
@@ -114,6 +131,11 @@ export const TOOL_DEFINITIONS = [
         clear: { type: "boolean", default: false },
         submit: { type: "boolean", default: false, description: "Press Enter after typing" },
         tabId: { type: "number" },
+        returnContext: {
+          type: "boolean",
+          default: true,
+          description: "Return the small area around the focused element afterwards (saves a snapshot)",
+        },
       },
       required: ["ref", "text"],
       additionalProperties: false,
@@ -197,6 +219,21 @@ export const TOOL_DEFINITIONS = [
   },
 ];
 
+function formatNodes(nodes) {
+  return nodes
+    .map((n) => {
+      const parts = [`[${n.ref}] ${n.role}`];
+      // One element per line: escape line breaks so values never split a row.
+      const flat = (v) => String(v).replace(/\r?\n/g, "\\n");
+      if (n.name) parts.push(`"${flat(n.name)}"`);
+      if (n.value && n.value.trim()) parts.push(`value="${flat(n.value)}"`);
+      if (n.focused) parts.push("(focused)");
+      if (n.disabled) parts.push("(disabled)");
+      return parts.join(" ");
+    })
+    .join("\n");
+}
+
 export function createSessionToolExecutor(bridge, config, onTabAssigned) {
   let sessionTabId = null;
 
@@ -245,6 +282,7 @@ export function createSessionToolExecutor(bridge, config, onTabAssigned) {
 
       case "tab_close": {
         const targetId = resolveTabId(args.tabId);
+        bridge.clearRefs(targetId); // old refs are meaningless after this
         const res = await bridge.call("tabs.close", {
           tabId: targetId,
           force: Boolean(args.force),
@@ -257,6 +295,7 @@ export function createSessionToolExecutor(bridge, config, onTabAssigned) {
       case "page_navigate": {
         assertAllowedUrl(args.url, config.blockedDomains);
         const targetId = resolveTabId(args.tabId);
+        bridge.clearRefs(targetId); // old refs are meaningless after this
         setSessionTab(targetId);
         const res = await bridge.call("page.navigate", { tabId: targetId, url: args.url });
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
@@ -265,23 +304,26 @@ export function createSessionToolExecutor(bridge, config, onTabAssigned) {
       case "page_snapshot": {
         const targetId = resolveTabId(args.tabId);
         setSessionTab(targetId);
+        const partial = Boolean(args.withinRef || args.query);
         const raw = await bridge.call("page.snapshot", {
           tabId: targetId,
           interactiveOnly: Boolean(args.interactiveOnly),
+          includeLandmarks: Boolean(args.includeLandmarks),
+          withinBackendId: args.withinRef
+            ? bridge.resolveRef(targetId, args.withinRef).backendDOMNodeId
+            : undefined,
+          scopeMinElements: args.scopeMinElements,
+          query: args.query,
+          maxElements: args.maxElements,
           blockedDomains: config.blockedDomains,
         });
         assertAllowedUrl(raw.url, config.blockedDomains);
-        const withRefs = bridge.storeSnapshotRefs(targetId, raw.nodes || []);
-        const lines = withRefs.map((n) => {
-          const parts = [`[${n.ref}] ${n.role}`];
-          if (n.name) parts.push(`"${n.name}"`);
-          if (n.value) parts.push(`value="${n.value}"`);
-          if (n.focused) parts.push("(focused)");
-          if (n.disabled) parts.push("(disabled)");
-          return parts.join(" ");
-        });
-        const header = `Tab ${targetId}: ${raw.title}\nURL: ${raw.url}\nElements (${withRefs.length}):\n`;
-        return { content: [{ type: "text", text: header + lines.join("\n") }] };
+        const withRefs = bridge.storeSnapshotRefs(targetId, raw.nodes || [], { append: partial });
+        const kind = args.withinRef ? ` within ${args.withinRef}` : args.query ? ` matching "${args.query}"` : "";
+        const header =
+          `Tab ${targetId}: ${raw.title}\nURL: ${raw.url}\nElements${kind} (${withRefs.length}` +
+          `${raw.truncated ? ", truncated" : ""}):\n`;
+        return { content: [{ type: "text", text: header + formatNodes(withRefs) }] };
       }
 
       case "page_click": {
@@ -291,12 +333,17 @@ export function createSessionToolExecutor(bridge, config, onTabAssigned) {
           tabId: targetId,
           backendDOMNodeId: resolved.backendDOMNodeId,
           doubleClick: Boolean(args.doubleClick),
+          returnContext: args.returnContext !== false,
         });
+        const ctx = res?.context?.nodes?.length
+          ? `\nFocused area (${res.context.nodes.length}):\n` +
+            formatNodes(bridge.storeSnapshotRefs(targetId, res.context.nodes, { append: true }))
+          : "";
         return {
           content: [
             {
               type: "text",
-              text: `Clicked [${args.ref}] (${resolved.role} "${resolved.name}"): ${JSON.stringify(res)}`,
+              text: `Clicked [${args.ref}] (${resolved.role} "${resolved.name}")${res?.method === "dom" ? " via DOM (element was covered)" : ""}` + ctx,
             },
           ],
         };
@@ -306,18 +353,26 @@ export function createSessionToolExecutor(bridge, config, onTabAssigned) {
         const targetId = resolveTabId(args.tabId);
         const resolved = bridge.resolveRef(targetId, args.ref);
         const text = String(args.text ?? "");
-        await bridge.call("page.type", {
+        const res = await bridge.call("page.type", {
           tabId: targetId,
           backendDOMNodeId: resolved.backendDOMNodeId,
           text,
           clear: Boolean(args.clear),
           submit: Boolean(args.submit),
+          returnContext: args.returnContext !== false,
         });
+        const ctx = res?.context?.nodes?.length
+          ? `\nFocused area (${res.context.nodes.length}):\n` +
+            formatNodes(bridge.storeSnapshotRefs(targetId, res.context.nodes, { append: true }))
+          : "";
         return {
           content: [
             {
               type: "text",
-              text: `Typed ${text.length} chars into [${args.ref}] (${resolved.role} "${resolved.name}")${args.submit ? " + Enter" : ""}`,
+              text:
+                `Typed ${text.length} chars into [${args.ref}] (${resolved.role} "${resolved.name}")` +
+                `${args.submit ? " + Enter" : ""}` +
+                ctx,
             },
           ],
         };

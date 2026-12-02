@@ -1,19 +1,7 @@
+import { buildSnapshot } from "./snapshot-core.js";
+
 const DEFAULT_HUB_WS = "ws://127.0.0.1:19222/ext";
 const MAX_LOG_ENTRIES = 200;
-const INTERACTIVE_ROLES = new Set([
-  "button",
-  "link",
-  "textbox",
-  "searchbox",
-  "combobox",
-  "checkbox",
-  "radio",
-  "menuitem",
-  "tab",
-  "option",
-  "switch",
-]);
-
 let socket = null;
 const attachedTabs = new Set();
 const consoleBuffers = new Map();
@@ -272,9 +260,48 @@ async function waitForTabComplete(tabId, timeoutMs = 15000) {
   });
 }
 
+async function callOnNode(tabId, backendNodeId, fn) {
+  const { object } = await chrome.debugger.sendCommand({ tabId }, "DOM.resolveNode", { backendNodeId });
+  return chrome.debugger.sendCommand({ tabId }, "Runtime.callFunctionOn", {
+    objectId: object.objectId,
+    functionDeclaration: fn,
+    returnByValue: true,
+  });
+}
+
+// True when the topmost element at (x, y) is the target or inside it.
+async function hitsTarget(tabId, backendNodeId, x, y) {
+  try {
+    const hit = await chrome.debugger.sendCommand({ tabId }, "DOM.getNodeForLocation", {
+      x,
+      y,
+      includeUserAgentShadowDOM: false,
+    });
+    if (hit.backendNodeId === backendNodeId) return true;
+    const { object } = await chrome.debugger.sendCommand({ tabId }, "DOM.resolveNode", {
+      backendNodeId: hit.backendNodeId,
+    });
+    const { object: target } = await chrome.debugger.sendCommand({ tabId }, "DOM.resolveNode", {
+      backendNodeId,
+    });
+    const { result } = await chrome.debugger.sendCommand({ tabId }, "Runtime.callFunctionOn", {
+      objectId: target.objectId,
+      functionDeclaration: "function(other){return this===other||this.contains(other)}",
+      arguments: [{ objectId: object.objectId }],
+      returnByValue: true,
+    });
+    return Boolean(result?.value);
+  } catch {
+    return true; // cannot verify: keep the native click
+  }
+}
+
 async function getElementCenter(tabId, backendNodeId) {
   try {
-    await chrome.debugger.sendCommand({ tabId }, "DOM.scrollIntoViewIfNeeded", { backendNodeId });
+    // Center it: sticky headers and chat bars cover elements at the viewport edges.
+    await callOnNode(tabId, backendNodeId, "function(){this.scrollIntoView({block:'center',inline:'center'})}").catch(
+      () => chrome.debugger.sendCommand({ tabId }, "DOM.scrollIntoViewIfNeeded", { backendNodeId })
+    );
     const { model } = await chrome.debugger.sendCommand({ tabId }, "DOM.getBoxModel", {
       backendNodeId,
     });
@@ -288,6 +315,37 @@ async function getElementCenter(tabId, backendNodeId) {
       "Stale element reference (element moved or removed from DOM). Run page_snapshot again."
     );
   }
+}
+
+async function leanSnapshot(tabId, params) {
+  const { nodes } = await chrome.debugger.sendCommand({ tabId }, "Accessibility.getFullAXTree");
+  return buildSnapshot(nodes, {
+    interactiveOnly: Boolean(params.interactiveOnly),
+    includeLandmarks: Boolean(params.includeLandmarks),
+    withinBackendId: params.withinBackendId,
+    aroundFocus: Boolean(params.aroundFocus),
+    scopeMinElements: params.scopeMinElements,
+    query: params.query,
+    maxElements: params.maxElements,
+  });
+}
+
+// After a click or typing, return the small area around the focused element (or
+// the acted-on element) so the agent can verify without a full page snapshot.
+async function actionContext(params, fallbackBackendId) {
+  if (params.returnContext === false) return undefined;
+  const base = { scopeMinElements: params.contextMinElements ?? 15, maxElements: 40 };
+  // Editors often take focus a moment after the click: poll briefly for it.
+  for (let i = 0; i < 4; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    const ctx = await leanSnapshot(params.tabId, { ...base, aroundFocus: true });
+    if (ctx.scope !== "not-found") return ctx;
+  }
+  // Nothing specific focused: show the container (e.g. the post) of the acted-on element.
+  return leanSnapshot(params.tabId, {
+    ...base,
+    withinBackendId: fallbackBackendId || params.backendDOMNodeId,
+  });
 }
 
 async function clickCenter(tabId, x, y, doubleClick = false) {
@@ -410,45 +468,22 @@ async function dispatchRpc(method, params) {
     case "page.snapshot": {
       await ensureDebugger(params.tabId, params.blockedDomains || []);
       const tab = await chrome.tabs.get(params.tabId);
-      const { nodes } = await chrome.debugger.sendCommand(
-        { tabId: params.tabId },
-        "Accessibility.getFullAXTree"
-      );
-
-      const cleaned = [];
-      for (const n of nodes || []) {
-        if (n.ignored || !n.backendDOMNodeId) continue;
-        const role = n.role?.value || "";
-        const name = (n.name?.value || "").trim();
-        const value = n.value?.value !== undefined ? String(n.value.value) : undefined;
-        if (!role || role === "none" || role === "generic" || role === "InlineTextBox") continue;
-        if (params.interactiveOnly && !INTERACTIVE_ROLES.has(role)) continue;
-        if (!name && !value && !INTERACTIVE_ROLES.has(role)) continue;
-
-        const props = Object.fromEntries((n.properties || []).map((p) => [p.name, p.value?.value]));
-        cleaned.push({
-          role,
-          name: name.slice(0, 240),
-          value: value ? value.slice(0, 240) : undefined,
-          focused: Boolean(props.focused),
-          disabled: Boolean(props.disabled),
-          backendDOMNodeId: n.backendDOMNodeId,
-        });
-        if (cleaned.length >= 450) break;
-      }
-
-      return {
-        url: tab.url || "",
-        title: tab.title || "",
-        nodes: cleaned,
-      };
+      const result = await leanSnapshot(params.tabId, params);
+      return { url: tab.url || "", title: tab.title || "", ...result };
     }
 
     case "page.click": {
       await ensureDebugger(params.tabId);
       const { x, y } = await getElementCenter(params.tabId, params.backendDOMNodeId);
-      await clickCenter(params.tabId, x, y, Boolean(params.doubleClick));
-      return { x, y };
+      let method = "mouse";
+      if (await hitsTarget(params.tabId, params.backendDOMNodeId, x, y)) {
+        await clickCenter(params.tabId, x, y, Boolean(params.doubleClick));
+      } else {
+        // Something covers the element (sticky bar, overlay): click it through the DOM.
+        method = "dom";
+        await callOnNode(params.tabId, params.backendDOMNodeId, "function(){this.click()}");
+      }
+      return { x, y, method, context: await actionContext(params) };
     }
 
     case "page.type": {
@@ -486,7 +521,7 @@ async function dispatchRpc(method, params) {
       if (params.submit) {
         await sendNamedKey(params.tabId, "Enter");
       }
-      return { ok: true };
+      return { ok: true, context: await actionContext(params, params.backendDOMNodeId) };
     }
 
     case "page.pressKey": {

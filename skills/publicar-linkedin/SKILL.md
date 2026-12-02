@@ -24,14 +24,16 @@ LinkedIn retira de la página los posts que quedan lejos de la vista, así que *
 
 1. **Abre en segundo plano:** `tab_open` con `active: false` en `https://www.linkedin.com/feed/` (o la página que pida el usuario).
 2. **Identidad:** confirma que actúas como Luis Alfredo Narváez Pinedo (cuenta personal). Para **sistad.pe**, cambia la identidad en el selector de LinkedIn y confirma en un snapshot que muestra sistad.pe antes de escribir.
-3. **Bucle, post por post:**
-   1. `page_snapshot` y lee el post completo, no solo el titular.
-   2. **¿Es relevante y comentable?** Si no (anuncio, tema fuera del perfil, ya comentado), sigue con el siguiente.
-   3. **Redacta** con la skill de voz y pasa su verificación.
-   4. `page_click` en "Comentar" de **ese** post → `page_snapshot` → `page_type` en el editor que se abrió → `page_click` en el botón "Comentar" del editor.
-   5. **Verifica** con un nuevo `page_snapshot`: debe aparecer tu comentario ("Luis Alfredo Narváez Pinedo · Tú") en ese post y el editor vacío. Si no aparece, no reintentes a ciegas.
-   6. **Anota** el post en tu lista de comentados (autor + tema en pocas palabras).
-   7. `page_scroll` hacia abajo y repite hasta llegar a la cantidad pedida.
+3. **Bucle, post por post (ahorrando tokens):**
+   1. Localiza los posts con `page_snapshot` `query: "Comentar"` (≈100 tokens): un botón por post.
+   2. Lee cada post con `page_snapshot` `withinRef: <ref del botón Comentar>` (≈500 tokens, texto completo del post). **No** pidas snapshots completos de la página salvo que lo necesites.
+   3. **¿Es relevante y comentable?** Si no (anuncio, tema fuera del perfil, ya comentado), sigue con el siguiente.
+   4. **Redacta** con la skill de voz y pasa su verificación.
+   5. `page_click` en ese "Comentar": la respuesta trae el **área enfocada** (el editor que se abrió y los comentarios del post). Revisa ahí que no haya ya un comentario tuyo ("· Tú").
+   6. `page_type` en el editor de esa área: la respuesta vuelve a mostrar el área; confirma que el texto quedó bajo **ese** post y localiza el botón "Comentar" del editor.
+   7. `page_click` en ese botón y confirma en el área devuelta que aparece "Luis Alfredo Narváez Pinedo · Tú".
+   8. **Anota** el post (autor + tema) en tu lista de comentados.
+   9. `page_scroll` y vuelve al paso 1 hasta llegar a la cantidad pedida.
 4. **Nunca comentes dos veces el mismo post:** antes de comentar, revisa tu lista y además si el post ya muestra un comentario tuyo ("· Tú"). LinkedIn puede volver a mostrar posts que ya pasaste.
 5. **Informa al final** con la lista de lo comentado (autor, tema y el texto publicado), sin pegar contenido privado.
 

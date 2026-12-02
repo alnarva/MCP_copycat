@@ -133,7 +133,11 @@ export class ExtensionBridge {
     this.peers = new Map(); // peerId -> { peer, browser, connectedAt }
     this.tabOwner = new Map(); // tabId -> peerId
     this.pending = new Map();
+    // tabId -> Map(ref -> {backendDOMNodeId, role, short label}). In memory only,
+    // dropped on navigation/close and after refTtlMs idle: no page content lingers.
     this.tabRefs = new Map();
+    this.refsTouched = new Map(); // tabId -> last use (ms)
+    this.refTtlMs = Number(config?.refTtlMs ?? 5 * 60_000);
     this.pingTimer = null;
   }
 
@@ -329,16 +333,44 @@ export class ExtensionBridge {
     });
   }
 
-  storeSnapshotRefs(tabId, nodes) {
-    const map = new Map();
-    const enriched = nodes.map((node, index) => {
-      const ref = `e${index + 1}`;
-      map.set(ref, {
-        tabId,
-        backendDOMNodeId: node.backendDOMNodeId,
-        role: node.role,
-        name: node.name,
-      });
+  // Full snapshots start a fresh ref map. Partial ones (scoped, query, action
+  // context) append to it, reusing the ref of any node already mapped, so refs
+  // from the last full snapshot stay valid.
+  clearRefs(tabId) {
+    this.tabRefs.delete(tabId);
+    this.refsTouched.delete(tabId);
+  }
+
+  #sweepRefs() {
+    const now = Date.now();
+    for (const [tabId, at] of this.refsTouched) {
+      if (now - at >= this.refTtlMs) this.clearRefs(tabId);
+    }
+  }
+
+  storeSnapshotRefs(tabId, nodes, { append = false } = {}) {
+    this.#sweepRefs();
+    this.refsTouched.set(tabId, Date.now());
+    let map = append ? this.tabRefs.get(tabId) : null;
+    if (!map) map = new Map();
+    const byBackend = new Map();
+    let next = 1;
+    for (const [ref, t] of map) {
+      byBackend.set(t.backendDOMNodeId, ref);
+      next = Math.max(next, Number(ref.slice(1)) + 1);
+    }
+    const enriched = nodes.map((node) => {
+      let ref = byBackend.get(node.backendDOMNodeId);
+      if (!ref) {
+        ref = `e${next++}`;
+        byBackend.set(node.backendDOMNodeId, ref);
+        map.set(ref, {
+          tabId,
+          backendDOMNodeId: node.backendDOMNodeId,
+          role: node.role,
+          name: String(node.name || "").slice(0, 60),
+        });
+      }
       return { ...node, ref };
     });
     this.tabRefs.set(tabId, map);
@@ -346,6 +378,8 @@ export class ExtensionBridge {
   }
 
   resolveRef(tabId, ref) {
+    this.#sweepRefs();
+    if (this.tabRefs.has(tabId)) this.refsTouched.set(tabId, Date.now());
     const map = this.tabRefs.get(tabId);
     if (!map) {
       throw new Error(`No snapshot cached for tabId=${tabId}. Run page_snapshot first.`);
