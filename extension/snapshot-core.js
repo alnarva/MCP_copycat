@@ -14,6 +14,12 @@ export const INTERACTIVE_ROLES = new Set([
   "tab",
   "option",
   "switch",
+  "spinbutton",
+  "slider",
+  "listbox",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "treeitem",
 ]);
 
 // Page chrome that repeats on every snapshot (site header, sidebars, footer).
@@ -52,18 +58,25 @@ export function buildSnapshot(nodes, opts = {}) {
     let cur = n.parentId ? byId.get(n.parentId) : null;
     for (let depth = 0; cur && depth < 4; depth++) {
       const k = keepable(cur);
-      if (k && k.name) return k.name.toLowerCase().includes(kept.name.toLowerCase());
+      if (k && k.name) {
+        const squash = (t) => t.toLowerCase().replace(/\s+/g, " ");
+        return squash(k.name).includes(squash(kept.name));
+      }
       cur = cur.parentId ? byId.get(cur.parentId) : null;
     }
     return false;
   };
   const keepableRaw = (n) => {
     if (n.ignored || !n.backendDOMNodeId) return null;
-    const role = n.role?.value || "";
+    let role = n.role?.value || "";
+    const props0 = propsOf(n);
+    // Focusable elements without a role (custom sliders, div buttons) are still
+    // things an agent must be able to click or drag.
+    if (role === "generic" && opts.interactiveOnly && props0.focusable && !props0.editable) role = "focusable";
     if (SKIP_ROLES.has(role)) return null;
     const name = String(n.name?.value || "").replace(ZERO_WIDTH, "").trim();
     const value = n.value?.value !== undefined ? String(n.value.value) : undefined;
-    const interactive = INTERACTIVE_ROLES.has(role);
+    const interactive = INTERACTIVE_ROLES.has(role) || role === "focusable";
     if (opts.interactiveOnly && !interactive) return null;
     if (!name && !value && !interactive) return null;
     if (role === "StaticText" && /^[\d.,\s]+$/.test(name)) return null;
@@ -212,7 +225,9 @@ const STOP_WORDS = new Set(
 const ROLE_WORDS = {
   boton: ["button"], botones: ["button"], button: ["button"], buttons: ["button"],
   enlace: ["link"], enlaces: ["link"], vinculo: ["link"], link: ["link"], links: ["link"],
-  campo: ["textbox", "searchbox", "combobox"], input: ["textbox", "searchbox", "combobox"],
+  campo: ["textbox", "searchbox", "combobox", "spinbutton"], input: ["textbox", "searchbox", "combobox", "spinbutton"],
+  numero: ["spinbutton"], number: ["spinbutton"], spinbutton: ["spinbutton"],
+  deslizador: ["slider"], slider: ["slider"], lista: ["listbox", "list"], listbox: ["listbox"],
   cuadro: ["textbox", "searchbox"], editor: ["textbox"], textbox: ["textbox"], caja: ["textbox"],
   buscador: ["searchbox", "textbox", "combobox"], busqueda: ["searchbox", "textbox", "combobox"], search: ["searchbox", "textbox", "combobox"],
   casilla: ["checkbox"], checkbox: ["checkbox"], interruptor: ["switch"], switch: ["switch"],
@@ -238,6 +253,8 @@ export function findElements(nodes, query, opts = {}) {
     if (ROLE_WORDS[w]) ROLE_WORDS[w].forEach((r) => roleSet.add(r));
     else if (!STOP_WORDS.has(w)) textWords.push(w);
   }
+  // A query made only of short words ("A", "de") still means that text.
+  if (!textWords.length && !roleSet.size) textWords.push(...words);
   // "button Comentar" or "botón Comentar": the role word is consumed above.
   const phrase = textWords.join(" ");
   const all = buildSnapshot(nodes, {

@@ -185,3 +185,19 @@ describe("snapshot-core: action context centered on the focused editor", () => {
     assert.ok(r.nodes.some((n) => n.role === "textbox" && n.focused));
   });
 });
+
+describe("snapshot-core: unnamed controls", () => {
+  it("keeps number inputs and sliders even without a name, and finds them by role word", () => {
+    let id = 12000;
+    const mk = (role, name, parent) => {
+      const n = { nodeId: String(++id), parentId: parent?.nodeId, childIds: [], role: { value: role }, name: { value: name }, backendDOMNodeId: id };
+      if (parent) parent.childIds.push(n.nodeId);
+      return n;
+    };
+    const r = mk("RootWebArea", "x");
+    const list = [r, mk("spinbutton", "", r), mk("slider", "", r)];
+    const roles = buildSnapshot(list, { interactiveOnly: true }).nodes.map((n) => n.role);
+    assert.deepEqual(roles, ["spinbutton", "slider"]);
+    assert.equal(findElements(list, "campo número").nodes[0].role, "spinbutton");
+  });
+});

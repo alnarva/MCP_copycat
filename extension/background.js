@@ -658,9 +658,17 @@ async function dispatchRpc(method, params) {
     }
 
     case "page.navigate": {
-      if (params.url === "back") await chrome.tabs.goBack(params.tabId);
-      else if (params.url === "forward") await chrome.tabs.goForward(params.tabId);
-      else if (params.url === "reload") await chrome.tabs.reload(params.tabId);
+      if (params.url === "back" || params.url === "forward") {
+        await ensureDebugger(params.tabId);
+        const { currentIndex, entries } = await chrome.debugger.sendCommand(
+          { tabId: params.tabId },
+          "Page.getNavigationHistory"
+        );
+        const target = entries[currentIndex + (params.url === "back" ? -1 : 1)];
+        if (!target) throw new Error(`No ${params.url === "back" ? "previous" : "next"} page in this tab's history.`);
+        await chrome.debugger.sendCommand({ tabId: params.tabId }, "Page.navigateToHistoryEntry", { entryId: target.id });
+        await new Promise((r) => setTimeout(r, 500));
+      } else if (params.url === "reload") await chrome.tabs.reload(params.tabId);
       else await chrome.tabs.update(params.tabId, { url: params.url });
       await new Promise((r) => setTimeout(r, 300));
       const ready = await waitForTabComplete(params.tabId);
@@ -756,18 +764,38 @@ async function dispatchRpc(method, params) {
     case "page.drag": {
       await ensureDebugger(params.tabId);
       const from = await pointOf(params.tabId, params, "from_");
+      // Resolve the target after the source: centering the source may scroll the page.
       const to = await pointOf(params.tabId, params, "to_");
-      await mouse(params.tabId, "mouseMoved", from.x, from.y);
-      await mouse(params.tabId, "mousePressed", from.x, from.y, { button: "left", buttons: 1, clickCount: 1 });
-      const steps = 12;
-      for (let i = 1; i <= steps; i++) {
-        const x = from.x + ((to.x - from.x) * i) / steps;
-        const y = from.y + ((to.y - from.y) * i) / steps;
-        await mouse(params.tabId, "mouseMoved", x, y, { button: "left", buttons: 1 });
-        await new Promise((r) => setTimeout(r, 16));
+      const tabId = params.tabId;
+      // Native HTML5 drag & drop does not start from synthetic mouse moves:
+      // intercept the drag Chrome would start and replay it as drag events.
+      let dragData = null;
+      const onDrag = (source, method, ev) => {
+        if (source.tabId === tabId && method === "Input.dragIntercepted") dragData = ev.data;
+      };
+      chrome.debugger.onEvent.addListener(onDrag);
+      await chrome.debugger.sendCommand({ tabId }, "Input.setInterceptDrags", { enabled: true }).catch(() => {});
+      try {
+        await mouse(tabId, "mouseMoved", from.x, from.y);
+        await mouse(tabId, "mousePressed", from.x, from.y, { button: "left", buttons: 1, clickCount: 1 });
+        const steps = 12;
+        for (let i = 1; i <= steps && !dragData; i++) {
+          const x = from.x + ((to.x - from.x) * i) / steps;
+          const y = from.y + ((to.y - from.y) * i) / steps;
+          await mouse(tabId, "mouseMoved", x, y, { button: "left", buttons: 1 });
+          await new Promise((r) => setTimeout(r, 16));
+        }
+        if (dragData) {
+          for (const type of ["dragEnter", "dragOver", "drop"]) {
+            await chrome.debugger.sendCommand({ tabId }, "Input.dispatchDragEvent", { type, x: to.x, y: to.y, data: dragData });
+          }
+        }
+        await mouse(tabId, "mouseReleased", to.x, to.y, { button: "left", buttons: 1, clickCount: 1 });
+      } finally {
+        chrome.debugger.onEvent.removeListener(onDrag);
+        await chrome.debugger.sendCommand({ tabId }, "Input.setInterceptDrags", { enabled: false }).catch(() => {});
       }
-      await mouse(params.tabId, "mouseReleased", to.x, to.y, { button: "left", buttons: 1, clickCount: 1 });
-      return { from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y } };
+      return { from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y }, html5: Boolean(dragData) };
     }
 
     case "page.text": {

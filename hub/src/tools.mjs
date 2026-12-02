@@ -196,7 +196,7 @@ export function createSessionToolExecutor(bridge, config, onTabAssigned) {
           to_x: args.toX,
           to_y: args.toY,
         });
-        return text(`Dragged from (${res.from.x}, ${res.from.y}) to (${res.to.x}, ${res.to.y})`);
+        return text(`Dragged from (${res.from.x}, ${res.from.y}) to (${res.to.x}, ${res.to.y})${res.html5 ? " (HTML5 drag & drop)" : ""}`);
       }
 
       case "page_set_value": {
@@ -347,7 +347,7 @@ export function createSessionToolExecutor(bridge, config, onTabAssigned) {
         });
         assertAllowedUrl(raw.url, config.blockedDomains);
         const withRefs = bridge.storeSnapshotRefs(targetId, raw.nodes || [], { append: partial });
-        const kind = args.withinRef ? ` within ${args.withinRef}` : args.query ? ` matching "${args.query}"` : "";
+        const kind = `${args.withinRef ? ` within ${args.withinRef}` : ""}${args.query ? ` matching "${args.query}"` : ""}`;
         const more = raw.truncated ? ", truncated: narrow with query or withinRef" : "";
         const header = partial
           ? `${withRefs.length} elements${kind}${more}:\n`
