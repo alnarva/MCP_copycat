@@ -16,7 +16,7 @@ Esta guía explica paso a paso cómo instalar el servidor MCP y la extensión de
 
 1. Clona este repositorio en la carpeta que prefieras y ejecuta el instalador:
    ```bash
-   git clone <URL_DEL_REPOSITORIO> MCP_DEBChrome
+   git clone https://github.com/alnarva/MCP_copycat.git MCP_DEBChrome
    cd MCP_DEBChrome
    ./install.sh
    ```
@@ -48,7 +48,7 @@ Esta guía explica paso a paso cómo instalar el servidor MCP y la extensión de
    debchrome token
    ```
 7. Haz clic en el icono de **DEBChrome** en Chrome, pega el token en el campo **Token**, y pulsa **Guardar y Conectar**:
-   - El badge sobre el icono cambiará a **`MCP`** en color verde.
+   - El gato del icono se pondrá **verde** (naranja = pausado, gris = desconectado; el tooltip dice «conectado (MCP)»).
    - Si ejecutas `debchrome status` en tu terminal, verás `"extensionConnected": true`.
 
 > **Nota sobre WSL2 en Windows:** En WSL2 con modo `mirrored` o `localhostForwarding=true` (por defecto en Windows 11), `ws://127.0.0.1:19222/ext` conecta directamente el Chrome de Windows con el Hub corriendo dentro de WSL2.

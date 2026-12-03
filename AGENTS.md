@@ -4,7 +4,13 @@ Si un usuario te pide **instalar, configurar o verificar este repositorio (`DEBC
 
 ## 1. Instalación Automática del Servidor MCP
 
-Ejecuta desde la raíz de este repositorio:
+Si el usuario solo te dio el link del repositorio, clónalo primero y entra en la carpeta:
+
+```bash
+git clone https://github.com/alnarva/MCP_copycat.git ~/MCP_DEBChrome && cd ~/MCP_DEBChrome
+```
+
+Luego ejecuta desde la raíz de este repositorio:
 
 ```bash
 ./install.sh --sync
@@ -24,7 +30,7 @@ Por políticas de seguridad de Google Chrome, ningún proceso externo puede inst
 
 1. Abrir `chrome://extensions` en Google Chrome y activar **Modo de desarrollador**.
 2. Pulsar **Cargar descomprimida** y elegir la carpeta `<RUTA_DEL_REPO>/extension`.
-3. *(Normalmente innecesario: `install.sh` ejecuta `debchrome pair`, que deja el token en `extension/pairing.json` y la extensión se conecta sola.)* Si el badge no pasa a verde, abrir el icono de **DEBChrome** en Chrome, pegar el token de `./bin/debchrome token` y pulsar **Guardar y Conectar** hasta ver el badge verde **`MCP`**.
+3. *(Normalmente innecesario: `install.sh` ejecuta `debchrome pair`, que deja el token en `extension/pairing.json` y la extensión se conecta sola.)* Si el gato del icono no se pone verde, abrir el icono de **DEBChrome** en Chrome, pegar el token de `./bin/debchrome token` y pulsar **Guardar y Conectar** hasta ver el gato verde (naranja = pausado, gris = desconectado; tooltip «conectado (MCP)»).
 
 **Alternativa sin clics (Brave / Chromium / Omarchy, no Google Chrome ≥ 137):** con permiso del usuario, ejecuta `./bin/debchrome autoload-extension`. Añade la extensión a `--load-extension` en `~/.config/*-flags.conf` (con respaldo `.debchrome.bak`). Después el usuario debe cerrar y volver a abrir el navegador.
 

@@ -76,15 +76,79 @@ async function getSettings() {
   return settings;
 }
 
+// Status is the cat's own colour instead of badge text (Chrome's badge box
+// covers half of a 16px icon): green connected, orange paused, grey off.
+// Only the green body/outline is recoloured; pink ears, eyes and highlights stay.
+const BADGE_STATES = {
+  connected: { hue: null, title: "Copycat — conectado (MCP)" },
+  paused: { hue: 30, title: "Copycat — en pausa" },
+  disconnected: { hue: "grey", title: "Copycat — desconectado" },
+};
+const ICON_SIZES = [16, 32, 48];
+let iconBitmaps = null;
+
+async function loadIconBitmaps() {
+  iconBitmaps ??= Promise.all(
+    ICON_SIZES.map(async (size) => {
+      const blob = await (await fetch(chrome.runtime.getURL(`icons/icon${size}.png`))).blob();
+      return createImageBitmap(blob);
+    })
+  );
+  return iconBitmaps;
+}
+
+// Recolour green pixels (hue 80-180°) to `hue` (degrees) or to grey.
+function recolorGreen(data, hue) {
+  for (let p = 0; p < data.length; p += 4) {
+    if (data[p + 3] === 0) continue;
+    const r = data[p] / 255, g = data[p + 1] / 255, b = data[p + 2] / 255;
+    const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+    if (d < 0.08 || max !== g) continue; // not a saturated green
+    let h = 60 * ((b - r) / d + 2);
+    if (h < 80 || h > 180) continue;
+    const l = (max + min) / 2;
+    const s = d / (1 - Math.abs(2 * l - 1));
+    let out;
+    if (hue === "grey") {
+      const v = Math.round(l * 255);
+      out = [v, v, v];
+    } else {
+      const c = (1 - Math.abs(2 * l - 1)) * s;
+      const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+      const m = l - c / 2;
+      const [r1, g1, b1] =
+        hue < 60 ? [c, x, 0] : hue < 120 ? [x, c, 0] : hue < 180 ? [0, c, x]
+        : hue < 240 ? [0, x, c] : hue < 300 ? [x, 0, c] : [c, 0, x];
+      out = [r1 + m, g1 + m, b1 + m].map((v) => Math.round(v * 255));
+    }
+    data[p] = out[0];
+    data[p + 1] = out[1];
+    data[p + 2] = out[2];
+  }
+}
+
+async function tintedIcon(hue) {
+  const bitmaps = await loadIconBitmaps();
+  const imageData = {};
+  ICON_SIZES.forEach((size, i) => {
+    const ctx = new OffscreenCanvas(size, size).getContext("2d");
+    ctx.drawImage(bitmaps[i], 0, 0, size, size);
+    const img = ctx.getImageData(0, 0, size, size);
+    if (hue !== null) recolorGreen(img.data, hue);
+    imageData[size] = img;
+  });
+  return imageData;
+}
+
 async function setBadge(state) {
-  const map = {
-    connected: { text: "MCP", color: "#16a34a" },
-    paused: { text: "PAUS", color: "#d97706" },
-    disconnected: { text: "OFF", color: "#6b7280" },
-  };
-  const item = map[state] || map.disconnected;
-  await chrome.action.setBadgeText({ text: item.text });
-  await chrome.action.setBadgeBackgroundColor({ color: item.color });
+  const item = BADGE_STATES[state] || BADGE_STATES.disconnected;
+  await chrome.action.setBadgeText({ text: "" });
+  await chrome.action.setTitle({ title: item.title });
+  try {
+    await chrome.action.setIcon({ imageData: await tintedIcon(item.hue) });
+  } catch (err) {
+    console.warn("[Copycat] icon:", err);
+  }
 }
 
 // Single-flight: concurrent callers (boot, alarm, popup) share one attempt so we

@@ -62,7 +62,7 @@ flowchart LR
 Requiere **Node.js >= 22** y **Google Chrome / Chromium / Brave**.
 
 ```bash
-git clone <URL_DE_ESTE_REPOSITORIO> MCP_DEBChrome
+git clone https://github.com/alnarva/MCP_copycat.git MCP_DEBChrome
 cd MCP_DEBChrome
 ./install.sh
 debchrome start
